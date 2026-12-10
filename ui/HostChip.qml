@@ -32,7 +32,7 @@ Item {
   implicitWidth: compact ? Style.space(28) : Style.space(120)
   implicitHeight: compact ? Style.space(24) : Style.space(120)
 
-  readonly property bool animationActive: root.animate && !Style.reduceMotion && root.visible
+  readonly property bool animationActive: root.animate && Style.reduceMotion !== true && root.visible
   readonly property real phaseStep: tick.interval / 5600
 
   function clamp01(value) {

@@ -300,7 +300,7 @@ Item {
         WheelHandler {
           onWheel: function(event) {
             if (nodeFlick.contentHeight > nodeFlick.height)
-              Util.wheelScroll(nodeFlick, event, Style.space(58))
+              root.host.scrollFlickable(nodeFlick, event, Style.space(58))
           }
         }
 

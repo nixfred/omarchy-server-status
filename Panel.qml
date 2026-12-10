@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.0.0"
+  readonly property string pluginVersion: "1.0.1"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -1659,6 +1659,20 @@ Panel {
     Quickshell.execDetached(["omarchy-launch-editor", selectionPath])
   }
 
+  function animMs(ms) {
+    return Style.reduceMotion === true ? 0 : ms
+  }
+
+  function scrollFlickable(flick, event, step) {
+    if (!flick || !event) return
+    var dy = event.pixelDelta && event.pixelDelta.y !== 0
+      ? event.pixelDelta.y * 2.5
+      : (event.angleDelta ? (event.angleDelta.y / 120) * step : 0)
+    var bottom = flick.originY + Math.max(0, flick.contentHeight - flick.height)
+    flick.contentY = Math.max(flick.originY, Math.min(bottom, flick.contentY - dy))
+    event.accepted = true
+  }
+
   function statusJson() {
     return JSON.stringify({
       version: root.pluginVersion,
@@ -1696,8 +1710,9 @@ Panel {
     })
   }
 
-  // Multi-monitor safe ShellIpc with view switching + live geometry inspection
-  ShellIpc {
+  // Universal Quickshell.Io IpcHandler (works across all Omarchy 4.x builds)
+  IpcHandler {
+    enabled: root.ipcTarget !== ""
     target: root.ipcTarget
     function open(): void { root.open() }
     function close(): void { root.close() }
@@ -1807,7 +1822,7 @@ Panel {
       ? Commons.Color.accent
       : (pillArea.containsMouse ? Style.hoverBorderColor : root.cardEdge)
 
-    Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+    Behavior on color { ColorAnimation { duration: root.animMs(110) } }
 
     Row {
       id: pillRow
@@ -2152,7 +2167,7 @@ Panel {
                 opacity: root.draggedHost === target ? 0.18 : (modelData.online ? 1 : 0.72)
                 scale: root.dragTargetHost === target ? 1.05 : 1
 
-                Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
+                Behavior on scale { NumberAnimation { duration: root.animMs(90) } }
 
                 Row {
                   id: monitoredChipContent
@@ -2792,7 +2807,7 @@ Panel {
                 WheelHandler {
                   onWheel: function(event) {
                     if (diskFlick.contentHeight > diskFlick.height)
-                      Util.wheelScroll(diskFlick, event, Style.space(68))
+                      root.scrollFlickable(diskFlick, event, Style.space(68))
                   }
                 }
 
@@ -2958,7 +2973,7 @@ Panel {
                 WheelHandler {
                   onWheel: function(event) {
                     if (workloadFlick.contentHeight > workloadFlick.height)
-                      Util.wheelScroll(workloadFlick, event, Style.space(56))
+                      root.scrollFlickable(workloadFlick, event, Style.space(56))
                   }
                 }
 
@@ -3224,7 +3239,7 @@ Panel {
         scale: visible ? 1.06 : 0.96
         z: 200
 
-        Behavior on scale { NumberAnimation { duration: Style.duration(80) } }
+        Behavior on scale { NumberAnimation { duration: root.animMs(80) } }
 
         Row {
           id: dragGhostContent

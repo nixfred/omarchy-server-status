@@ -19,7 +19,7 @@ Item {
   property real warnAt: 0.70
   property real failAt: 1.00
   property color stateColor: Commons.Color.accent
-  property color warnColor: Commons.Color.warning
+  property color warnColor: Commons.Color.accent
   property color failColor: Commons.Color.urgent
   property color ink: Commons.Color.popups.text
   property color inkDim: Util.alpha(Commons.Color.popups.text, 0.66)

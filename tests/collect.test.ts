@@ -1171,4 +1171,14 @@ describe("QML fleet-wide craft, security, and Qt 6.12 invariants", () => {
     expect(panel).toContain("target: Commons.Color");
     expect(panel).toContain("function onBackgroundChanged() { themeColorsFile.reload() }");
   });
+
+  test("uses only Omarchy 4.x portable QML APIs across all plugin files", () => {
+    for (const file of qmlFiles) {
+      const stripped = file.content.replace(/\/\/.*$/gm, "");
+      expect(stripped).not.toMatch(/\bShellIpc\b/);
+      expect(stripped).not.toMatch(/\bStyle\.duration\s*\(/);
+      expect(stripped).not.toMatch(/\bUtil\.wheelScroll\s*\(/);
+      expect(stripped).not.toMatch(/\bCommons\.Color\.warning\b/);
+    }
+  });
 });
