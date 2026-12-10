@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.nixfred.tailscale-host-monitor",
   "name": "Tailscale Host Monitor",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "nixfred",
   "license": "MIT",
   "homepage": "https://nixfred.com",

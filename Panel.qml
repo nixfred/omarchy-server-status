@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.0.1"
+  readonly property string pluginVersion: "1.0.2"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -1760,7 +1760,7 @@ Panel {
       id: barChip
       visible: root.barStyle === "chip"
       anchors.centerIn: parent
-      scale: button.pressScale
+      scale: button.pressScale !== undefined ? button.pressScale : 1
       compact: true
       animate: root.animateChip
       tint: root.stateColor(root.barState)
@@ -1779,7 +1779,7 @@ Panel {
       anchors.centerIn: parent
       width: Style.bar.iconCanvas
       height: Style.bar.iconCanvas
-      scale: button.pressScale
+      scale: button.pressScale !== undefined ? button.pressScale : 1
 
       Text {
         textFormat: Text.PlainText
