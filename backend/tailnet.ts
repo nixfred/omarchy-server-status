@@ -1,5 +1,5 @@
 import { readBounded, spawnFailure } from "./collect";
-import type { TailnetDevice, TailnetSnapshot } from "./model";
+import type { TailnetConnectionType, TailnetDevice, TailnetSnapshot } from "./model";
 
 const TAILSCALE_TIMEOUT_MS = 10_000;
 const MAX_TAILSCALE_STDOUT_BYTES = 4_194_304; // 4 MiB
@@ -9,7 +9,7 @@ const MAX_DEVICES = 512;
 type JsonRecord = Record<string, unknown>;
 
 function record(value: unknown): JsonRecord {
-  return value && typeof value === "object" ? value as JsonRecord : {};
+  return value && typeof value === "object" ? (value as JsonRecord) : {};
 }
 
 function strings(value: unknown): string[] {
@@ -24,6 +24,11 @@ function dnsShortName(value: unknown): string {
   return cleanDnsName(value).split(".")[0] || "";
 }
 
+function cleanTimestamp(value: unknown): string {
+  const raw = String(value || "");
+  return raw.startsWith("0001-") ? "" : raw;
+}
+
 export function deviceKind(osValue: unknown, tagsValue: unknown): string {
   const os = String(osValue || "unknown").toLowerCase();
   const tags = strings(tagsValue).map((tag) => tag.toLowerCase());
@@ -35,6 +40,19 @@ export function deviceKind(osValue: unknown, tagsValue: unknown): string {
   return os === "unknown" ? "Unknown device" : String(osValue);
 }
 
+function connectionTypeFor(
+  self: boolean,
+  online: boolean,
+  curAddr: string,
+  relay: string,
+): TailnetConnectionType {
+  if (self) return "self";
+  if (!online) return "offline";
+  if (curAddr !== "") return "direct";
+  if (relay !== "") return "relay";
+  return "direct";
+}
+
 function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
   const source = record(value);
   const id = String(source.ID || source.StableID || "");
@@ -42,11 +60,17 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
   const dnsName = cleanDnsName(source.DNSName);
   const dnsShort = dnsShortName(dnsName);
   const genericHostName = hostName === "" || hostName.toLowerCase() === "localhost";
-  const name = genericHostName ? (dnsShort || hostName || id) : hostName;
+  const name = genericHostName ? dnsShort || hostName || id : hostName;
   if (id === "" && name === "") return null;
   const os = String(source.OS || "unknown");
-  const lastSeenRaw = String(source.LastSeen || "");
-  const lastSeen = lastSeenRaw.startsWith("0001-") ? "" : lastSeenRaw;
+  const online = Boolean(source.Online);
+  const relay = String(source.Relay || "");
+  const curAddr = String(source.CurAddr || "");
+  const lastSeen = cleanTimestamp(source.LastSeen);
+  const keyExpiry = cleanTimestamp(source.KeyExpiry);
+  const rxBytes = Number(source.RxBytes);
+  const txBytes = Number(source.TxBytes);
+
   return {
     id: id || `${dnsName}|${hostName}`,
     name,
@@ -54,7 +78,7 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
     dnsName,
     os,
     kind: deviceKind(os, source.Tags),
-    online: Boolean(source.Online),
+    online,
     ips: strings(source.TailscaleIPs),
     tags: strings(source.Tags),
     lastSeen,
@@ -62,6 +86,15 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
     self,
     sshHost: dnsName || hostName || name,
     supportsMetrics: os.toLowerCase() === "linux",
+    relay,
+    curAddr,
+    connectionType: connectionTypeFor(self, online, curAddr, relay),
+    exitNode: Boolean(source.ExitNode),
+    exitNodeOption: Boolean(source.ExitNodeOption),
+    keyExpiry,
+    keyExpired: Boolean(source.Expired),
+    rxBytes: Number.isFinite(rxBytes) && rxBytes > 0 ? rxBytes : 0,
+    txBytes: Number.isFinite(txBytes) && txBytes > 0 ? txBytes : 0,
   };
 }
 
@@ -87,13 +120,16 @@ export function parseTailnetStatus(raw: string): TailnetSnapshot {
     return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
   });
 
-  return {
+  const version = String(parsed.Version || "");
+  const snapshot: TailnetSnapshot = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     backendState: String(parsed.BackendState || "Unknown"),
     devices,
     error: "",
   };
+  if (version) snapshot.version = version;
+  return snapshot;
 }
 
 export async function collectTailnetSnapshot(): Promise<TailnetSnapshot> {

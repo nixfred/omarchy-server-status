@@ -7,20 +7,34 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "ThemePalette.js" as ThemePalette
+import "ui"
 
 Panel {
   id: root
 
   moduleName: "io.github.nixfred.tailscale-host-monitor"
   ipcTarget: "io.github.nixfred.tailscale-host-monitor"
+  manageIpc: false
 
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "0.10.1"
+  readonly property string pluginVersion: "1.0.0"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
+
+  // Active cockpit view: "host" | "fleet" | "nodes" | "about"
+  property string activeTab: "host"
+  property string workloadFilter: "all"   // "all" | "alerts" | "docker" | "podman" | "lxc" | "kvm" | "pve"
+  property bool sessionPrivacy: false
+
+  readonly property var cockpitTabs: [
+    { key: "host",  label: "Host" },
+    { key: "fleet", label: "Fleet" },
+    { key: "nodes", label: "Nodes" },
+    { key: "about", label: "About" }
+  ]
 
   property bool refreshing: false
   property string processOutput: ""
@@ -39,6 +53,8 @@ Panel {
   property var pendingHosts: []
   property var snapshotsByHost: ({})
   property var previousByHost: ({})
+  // Rolling in-memory sparkline history per host (max 24 samples, never persisted).
+  property var historyByHost: ({})
   property var notifiedKeyByHost: ({})
   property string activeHost: ""
   property bool tailnetRefreshing: false
@@ -47,8 +63,8 @@ Panel {
   property string tailnetProcessError: ""
   property string tailnetError: ""
   property string tailnetBackendState: "Unknown"
+  property string tailnetVersion: ""
   property var tailnetDevices: []
-  property bool pickerOpen: false
   property bool selectionReady: false
   property var selectedHosts: []
   property var mutedWarningsByHost: ({})
@@ -88,12 +104,15 @@ Panel {
   readonly property int hostScanIntervalSec: cadenceSeconds(hostScanPreset, customHostScanSec, legacyRefreshIntervalSec)
   readonly property int tailnetScanIntervalSec: cadenceSeconds(tailnetScanPreset, customTailnetScanSec, 300)
   readonly property int allHostsScanIntervalSec: cadenceSeconds(allHostsScanPreset, customAllHostsScanSec, 300)
-  readonly property int panelWidth: boundedInt(setting("panelWidth", 1000), 320, 1200)
-  readonly property bool privacyMode: String(setting("privacyMode", false)).toLowerCase() === "true"
+  readonly property int panelWidth: boundedInt(setting("panelWidth", 1040), 320, 1400)
+  readonly property bool settingPrivacyMode: String(setting("privacyMode", false)).toLowerCase() === "true"
+  readonly property bool privacyMode: settingPrivacyMode || sessionPrivacy
+  readonly property string barStyle: String(setting("barStyle", "chip")) === "icon" ? "icon" : "chip"
+  readonly property bool animateChip: String(setting("animateChip", true)).toLowerCase() !== "false"
+
   // Backend output is byte-capped at the producer (backend/collect.ts and
   // backend/tailnet.ts); these budgets are defense in depth so no
-  // whole-stream collector remains in the shell process. .length counts
-  // UTF-16 units, which is fine for a backstop.
+  // whole-stream collector remains in the shell process.
   readonly property int maxBackendOutputChars: 2097152
   readonly property int maxBackendErrorChars: 16384
   readonly property string backendPath: decodeURIComponent(
@@ -115,6 +134,26 @@ Panel {
 
   readonly property var statusColors: ThemePalette.statusPalette(
     themeColorValues, fallbackStatusColors, String(Commons.Color.background))
+
+  // Pulse-series theme-adapted surface vocabulary (matches Pulse & Pastey).
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property color ink: Commons.Color.popups.text
+  readonly property color inkDim: Util.alpha(ink, 0.68)
+  readonly property color inkMuted: Util.alpha(ink, 0.44)
+  readonly property color card: Util.alpha(ink, 0.045)
+  readonly property color cardHover: Util.alpha(ink, 0.085)
+  readonly property color cardEdge: Util.alpha(ink, 0.14)
+  readonly property color rule: Util.alpha(ink, 0.12)
+  readonly property color wellBg: {
+    var bg = Commons.Color.popups.background
+    var luma = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b
+    var t = luma > 0.5 ? 0.08 : 0.26
+    return Qt.rgba(bg.r * (1 - t), bg.g * (1 - t), bg.b * (1 - t), Math.min(1, Math.max(0.85, bg.a)))
+  }
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+
   readonly property string snapshotCachePath: {
     var configured = String(Quickshell.env("XDG_CACHE_HOME") || "").trim()
     var directory = configured !== "" ? configured : Quickshell.env("HOME") + "/.cache"
@@ -125,27 +164,52 @@ Panel {
     return entry.trim()
   }).filter(function(entry) { return entry !== "" })
   readonly property var hostList: selectionReady ? selectedHosts : legacyHostList
-  // The bar icon judges EVERY saved target (summaryFor), so a saved target that matches no tailnet device must be drawn too.
-  // Dropping it made the icon red with no chip to explain why. After the first tailnet scan it becomes a visible "not on tailnet" chip.
+
+  // The bar icon judges EVERY saved target (summaryFor), so a saved target that
+  // matches no tailnet device must be drawn too. Only mark missing once a clean
+  // tailnet scan completed (never when tailscale itself errored out).
   readonly property var monitoredDevices: hostList.map(function(host) {
     var device = root.deviceForTarget(host)
-    return device !== null ? device : (root.tailnetInitialScanComplete ? root.missingDeviceFor(host) : null)
+    if (device !== null) return device
+    return (root.tailnetInitialScanComplete && root.tailnetError === "") ? root.missingDeviceFor(host) : null
   }).filter(function(device) { return device !== null })
+
   readonly property var activeDevice: root.deviceForTarget(activeHost)
-    || ((root.tailnetInitialScanComplete && activeHost !== "" && hostList.indexOf(activeHost) >= 0) ? root.missingDeviceFor(activeHost) : null)
-  readonly property var snapshot: snapshotsByHost[activeHost] || ({ host: null, containers: [], error: "" })
+    || ((root.tailnetInitialScanComplete && root.tailnetError === "" && activeHost !== "" && hostList.indexOf(activeHost) >= 0)
+      ? root.missingDeviceFor(activeHost) : null)
+
+  readonly property var snapshot: snapshotsByHost[activeHost] || ({ host: null, containers: [], error: "", rttMs: null })
   readonly property var hostInfo: snapshot.host || null
   readonly property var containers: snapshot.containers instanceof Array ? snapshot.containers : []
   readonly property var appContainers: containers.filter(function(item) {
-    return String(item && item.runtime || "") !== "kvm"
+    var rt = String(item && item.runtime || "")
+    return rt !== "kvm" && rt !== "pve"
   })
   readonly property var virtualMachines: containers.filter(function(item) {
-    return String(item && item.runtime || "") === "kvm"
+    var rt = String(item && item.runtime || "")
+    return rt === "kvm" || rt === "pve"
   })
-  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
-  readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property var activeHistory: historyByHost[activeHost] || ({ cpu: [], mem: [], rx: [], tx: [] })
+
+  readonly property var filteredAppContainers: filterWorkloads(appContainers, workloadFilter)
+  readonly property var filteredVirtualMachines: filterWorkloads(virtualMachines, workloadFilter)
+
+  readonly property var currentHostRows: hostRows(hostInfo, previousByHost[activeHost], elapsedSince(activeHost))
+  readonly property var diskRows: currentHostRows.filter(function(row) {
+    return String(row && row.id || "").indexOf("disk-") === 0
+  })
+  readonly property var cpuMetric: findRow(currentHostRows, "cpu")
+  readonly property var memMetric: findRow(currentHostRows, "mem")
+  readonly property var netMetric: findRow(currentHostRows, "net")
+  readonly property var systemdMetric: findRow(currentHostRows, "systemd-failed")
+
+  readonly property var fleetSummary: {
+    var _rev = alertPolicyRevision
+    var _snaps = snapshotsByHost
+    var _devs = monitoredDevices
+    return fleetRollup()
+  }
+
   readonly property string barState: {
     var observedAlertPolicyRevision = alertPolicyRevision
     if (!startupSweepComplete) return "pass"
@@ -155,12 +219,25 @@ Panel {
     return "warn"
   }
 
+  // Dynamic viewport headroom (Law 17: zero page scrolling, zero clipping on
+  // 1600x1000 logical gus and 1920x1080 vic).
+  readonly property real availableViewportHeight: panel.availableCardHeight > 0
+    ? Math.max(Style.space(420), panel.availableCardHeight - panel.verticalContentInset)
+    : Style.space(840)
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
   Component.onCompleted: {
     activeHost = hostList.length > 0 ? hostList[0] : ""
     resolveBackendRuntime()
+  }
+
+  function findRow(rows, id) {
+    for (var i = 0; i < rows.length; i += 1) {
+      if (rows[i] && rows[i].id === id) return rows[i]
+    }
+    return null
   }
 
   function backendReady() {
@@ -201,6 +278,11 @@ Panel {
     }
   }
 
+  function isIpAddress(value) {
+    var s = String(value || "")
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || s.indexOf(":") >= 0
+  }
+
   function normalizedHost(value) {
     var host = String(value || "").trim().toLowerCase()
     var at = host.lastIndexOf("@")
@@ -211,8 +293,14 @@ Panel {
   function deviceAliases(device) {
     if (!device) return []
     var values = [device.name, device.hostName, device.dnsName, device.sshHost]
-    var dnsShort = normalizedHost(device.dnsName).split(".")[0]
-    if (dnsShort !== "") values.push(dnsShort)
+    if (device.ips instanceof Array) {
+      for (var i = 0; i < device.ips.length; i += 1) values.push(device.ips[i])
+    }
+    var normDns = normalizedHost(device.dnsName)
+    if (normDns !== "" && !isIpAddress(normDns)) {
+      var dnsShort = normDns.split(".")[0]
+      if (dnsShort !== "") values.push(dnsShort)
+    }
     return values.map(normalizedHost).filter(function(value, index, all) {
       return value !== "" && all.indexOf(value) === index
     })
@@ -223,8 +311,11 @@ Panel {
     if (normalized === "") return false
     var aliases = deviceAliases(device)
     if (aliases.indexOf(normalized) >= 0) return true
+    // Never take the first dot-segment of an IP address ("100.64.0.1" -> "100"),
+    // or unrelated IP targets would collide on their first octet.
+    if (isIpAddress(normalized)) return false
     var shortName = normalized.split(".")[0]
-    return aliases.indexOf(shortName) >= 0
+    return shortName !== "" && aliases.indexOf(shortName) >= 0
   }
 
   function deviceForTarget(host) {
@@ -236,11 +327,11 @@ Panel {
 
   function missingDeviceFor(host) {
     var normalized = normalizedHost(host)
-    var shortName = normalized.split(".")[0]
+    var shortName = isIpAddress(normalized) ? normalized : normalized.split(".")[0]
     return {
       id: "missing|" + String(host), name: shortName, hostName: shortName, dnsName: normalized, os: "",
       kind: "Not on tailnet", online: false, ips: [], tags: [], lastSeen: "", active: false, self: false,
-      sshHost: String(host), supportsMetrics: false, missing: true
+      sshHost: String(host), supportsMetrics: false, missing: true, connectionType: "offline", relay: ""
     }
   }
 
@@ -335,7 +426,7 @@ Panel {
     maybeStartStartupSweep()
     if (opened) Qt.callLater(function() {
       if (typeof root === "undefined" || !root || typeof root.refreshSelectedHost !== "function") return
-      root.refreshSelectedHost()
+      root.refreshSelectedHost(false)
     })
   }
 
@@ -360,7 +451,10 @@ Panel {
       // replaces the file with a clean cache.
     }
     snapshotCacheReady = true
-    if (Object.keys(snapshotsByHost).length > 0) snapshotCacheWriteTimer.restart()
+    if (Object.keys(snapshotsByHost).length > 0) {
+      seedHistoryFromCache()
+      snapshotCacheWriteTimer.restart()
+    }
   }
 
   function writeSnapshotCache() {
@@ -587,9 +681,31 @@ Panel {
     var value = String(os || "").toLowerCase()
     if (value === "linux") return "󰌽"
     if (value === "windows") return "󰖳"
-    if (value === "macos" || value === "darwin" || value === "ios") return ""
+    if (value === "macos" || value === "darwin" || value === "ios") return "󰀵"
     if (value === "android") return "󰀲"
     return "󰟀"
+  }
+
+  function linkLabel(device) {
+    if (!device) return "Unknown"
+    if (device.missing === true) return "Not on tailnet"
+    if (device.self === true) return "This host"
+    if (!device.online) return "Offline"
+    if (device.connectionType === "relay" && device.relay) return "DERP " + String(device.relay).toUpperCase()
+    if (device.exitNode === true) return "Direct · Exit"
+    return "Direct"
+  }
+
+  function keyExpiryInfo(device) {
+    if (!device) return { state: "pass", text: "" }
+    if (device.keyExpired === true) return { state: "fail", text: "Key expired" }
+    if (!device.keyExpiry) return { state: "pass", text: "" }
+    var expMs = new Date(device.keyExpiry).getTime()
+    if (!isFinite(expMs)) return { state: "pass", text: "" }
+    var days = Math.ceil((expMs - Date.now()) / 86400000)
+    if (days <= 0) return { state: "fail", text: "Key expired" }
+    if (days <= 14) return { state: "warn", text: "Key expires in " + days + "d" }
+    return { state: "pass", text: "Expires in " + days + "d" }
   }
 
   function privateHostNumber(hostAlias, device) {
@@ -629,6 +745,7 @@ Panel {
     if (id === "tailscale-ip") return "100.x.x.x"
     if (id === "magic-dns") return "host.tailnet.example"
     if (id === "tailscale-tags") return "Private tags"
+    if (id === "systemd-failed") return detail.split(" · ")[0]
     return detail
   }
 
@@ -636,7 +753,9 @@ Panel {
     if (!privacyMode) return String(container && container.name || "")
     var list = sourceContainers instanceof Array ? sourceContainers : containers
     var index = list.indexOf(container)
-    return "Container " + String(Math.max(0, index) + 1).padStart(2, "0")
+    var rt = String(container && container.runtime || "")
+    var prefix = (rt === "kvm" || rt === "pve") ? "VM " : "Container "
+    return prefix + String(Math.max(0, index) + 1).padStart(2, "0")
   }
 
   // A backend spawn can never work without the runtime; this is the single
@@ -714,7 +833,7 @@ Panel {
     if (state === "warn") return "!"
     if (state === "fail") return "×"
     if (state === "idle") return "·"
-    if (state === "muted") return "−"
+    if (state === "muted") return "-"
     return "?"
   }
 
@@ -742,19 +861,29 @@ Panel {
     return "pass"
   }
 
+  function liveCpuUtilization(info, previous) {
+    if (!info || !previous || !previous.host) return null
+    var curTotal = Number(info.cpuTicksTotal)
+    var curIdle = Number(info.cpuTicksIdle)
+    var prevTotal = Number(previous.host.cpuTicksTotal)
+    var prevIdle = Number(previous.host.cpuTicksIdle)
+    if (!isFinite(curTotal) || !isFinite(prevTotal) || !isFinite(curIdle) || !isFinite(prevIdle)) return null
+    var dt = curTotal - prevTotal
+    var di = curIdle - prevIdle
+    if (dt <= 0 || di < 0 || di > dt) return null
+    return Math.max(0, Math.min(1, 1 - (di / dt)))
+  }
+
   function sharedMountsOf(disk) {
     return disk && disk.sharedMounts instanceof Array ? disk.sharedMounts : []
   }
 
-  // The backend reports one card per filesystem, not per mount point, because
-  // btrfs subvolumes and bind mounts share an allocation pool and would
-  // otherwise raise the same warning several times.
+  // The backend reports one card per filesystem/pool, not per mount point,
+  // because btrfs subvolumes, ZFS datasets, and bind mounts share one
+  // allocation pool and would otherwise raise the same warning several times.
   //
-  // The count goes in the LABEL, not the detail. The detail line is a single
-  // elided row on a quarter-width tile, so anything appended there is cut off
-  // before it can be read — which made a grouped card indistinguishable from a
-  // host that had simply lost three filesystems. The label is short, bold, and
-  // drawn first, so "Disk / +3" survives.
+  // The count goes in the LABEL, not the detail, so "Disk / +3" survives
+  // tile elision.
   function diskShareSuffix(disk) {
     var fstype = String(disk && disk.fstype || "")
     return sharedMountsOf(disk).length > 0 && fstype !== "" ? " · " + fstype : ""
@@ -777,8 +906,9 @@ Panel {
   function displayMetricTooltip(metric) {
     var text = String(metric && metric.tooltip || "")
     if (text === "" || !privacyMode) return text
-    // Mount paths name real directories. Keep the summary line, drop the list.
-    return String(metric && metric.id || "").indexOf("disk-") === 0
+    // Mount paths and systemd unit names reveal real host details. Keep summary line only.
+    var id = String(metric && metric.id || "")
+    return (id.indexOf("disk-") === 0 || id === "systemd-failed")
       ? text.split("\n")[0] : text
   }
 
@@ -786,27 +916,20 @@ Panel {
     if (!info) return []
     var rows = []
     // Judge the 5-minute average, not load1. Opening the SSH session for a
-    // refresh briefly spikes the remote run queue itself: PAM session hooks
-    // and /etc/update-motd.d scripts (fail2ban, podman, incus, log greps) run
-    // on connect, concurrently with this plugin's own docker/podman queries. A load1
-    // sample read inside that burst reports a critical alert on a host that is
-    // sitting idle, immediately followed by a recovery notification.
-    //
-    // A consecutive-sample debounce would not catch this: the burst is caused
-    // by our own connection, so it recurs on every single refresh rather than
-    // flapping randomly. A longer averaging window is what actually rejects a
-    // two-second spike, and sustained load — the thing worth alerting on —
-    // still reaches load5 within a couple of scans.
-    //
+    // refresh briefly spikes the remote run queue itself (PAM session hooks
+    // and /etc/update-motd.d scripts running concurrently with our queries).
     // Diagnosed by @kanthi with sar -q evidence from a 4-vCPU Azure VM.
     var loadPerCore = info.cpuCount > 0 ? info.load5 / info.cpuCount : 0
+    var liveUtil = liveCpuUtilization(info, previous)
     rows.push({
       id: "cpu",
       label: "CPU load",
       state: levelFor(loadPerCore, 0.7, 1.0),
       detail: "1m " + info.load1.toFixed(2) + " · 5m " + info.load5.toFixed(2)
         + " · 15m " + info.load15.toFixed(2) + " · " + info.cpuCount + " cores",
-      value: Math.min(1, loadPerCore)
+      value: Math.min(1, loadPerCore),
+      rawLoadFrac: loadPerCore,
+      liveUtil: liveUtil
     })
     var memFrac = info.memTotalBytes > 0 ? (info.memTotalBytes - info.memAvailableBytes) / info.memTotalBytes : 0
     rows.push({
@@ -817,8 +940,9 @@ Panel {
         + (info.swapUsedBytes > 0 ? " · swap " + formatBytes(info.swapUsedBytes) : ""),
       value: memFrac
     })
-    for (var index = 0; index < info.disks.length; index += 1) {
-      var disk = info.disks[index]
+    var disks = info.disks instanceof Array ? info.disks : []
+    for (var index = 0; index < disks.length; index += 1) {
+      var disk = disks[index]
       var frac = disk.totalBytes > 0 ? disk.usedBytes / disk.totalBytes : 0
       var sharedCount = sharedMountsOf(disk).length
       rows.push({
@@ -831,13 +955,18 @@ Panel {
       })
     }
     var netDetail = "rx " + formatBytes(info.netRxBytes) + " · tx " + formatBytes(info.netTxBytes) + " total"
+    var rxRate = -1
+    var txRate = -1
     if (previous && previous.host && elapsedSec > 0) {
       var rx = (info.netRxBytes - previous.host.netRxBytes) / elapsedSec
       var tx = (info.netTxBytes - previous.host.netTxBytes) / elapsedSec
-      if (rx >= 0 && tx >= 0)
+      if (rx >= 0 && tx >= 0) {
+        rxRate = rx
+        txRate = tx
         netDetail = "↓ " + formatBytes(rx) + "/s · ↑ " + formatBytes(tx) + "/s"
+      }
     }
-    rows.push({ id: "net", label: "Network", state: "pass", detail: netDetail, value: 0 })
+    rows.push({ id: "net", label: "Network", state: "pass", detail: netDetail, value: 0, rxRate: rxRate, txRate: txRate })
     rows.push({
       id: "uptime",
       label: "Uptime",
@@ -845,6 +974,17 @@ Panel {
       detail: formatUptime(info.uptimeSeconds) + " · " + info.hostname,
       value: 0
     })
+    if (info.failedUnits instanceof Array && info.failedUnits.length > 0) {
+      var count = info.failedUnits.length
+      rows.push({
+        id: "systemd-failed",
+        label: "Systemd",
+        state: "warn",
+        detail: count + " failed unit" + (count === 1 ? "" : "s") + " · " + info.failedUnits[0],
+        value: 0,
+        tooltip: count + " failed systemd unit" + (count === 1 ? "" : "s") + "\n" + info.failedUnits.map(plain).join("\n")
+      })
+    }
     return rows
   }
 
@@ -863,6 +1003,12 @@ Panel {
       detail: lastSeenText(device),
       value: 0
     }, {
+      id: "tailscale-link",
+      label: "Connection",
+      state: device.online ? (device.connectionType === "relay" ? "warn" : "pass") : "fail",
+      detail: linkLabel(device) + (device.rxBytes > 0 || device.txBytes > 0 ? " · ↓ " + formatBytes(device.rxBytes) + " · ↑ " + formatBytes(device.txBytes) : ""),
+      value: 0
+    }, {
       id: "device-type",
       label: "Device type",
       state: "pass",
@@ -872,12 +1018,17 @@ Panel {
     var ip = primaryIp(device)
     if (ip !== "") rows.push({ id: "tailscale-ip", label: "Tailscale IP", state: "pass", detail: ip, value: 0 })
     if (device.dnsName) rows.push({ id: "magic-dns", label: "MagicDNS", state: "pass", detail: device.dnsName, value: 0 })
+    var expiry = keyExpiryInfo(device)
+    if (expiry.text !== "") {
+      rows.push({ id: "tailscale-key-expiry", label: "Node key", state: expiry.state, detail: expiry.text, value: 0 })
+    }
     if (device.tags instanceof Array && device.tags.length > 0)
       rows.push({ id: "tailscale-tags", label: "Tags", state: "pass", detail: device.tags.join(", "), value: 0 })
     return rows
   }
 
   function containerState(container) {
+    if (!container) return "unknown"
     if (container.oomKilled) return "fail"
     if (container.state === "running") {
       if (container.health === "unhealthy") return "fail"
@@ -886,27 +1037,70 @@ Panel {
     }
     if (container.state === "restarting") return "fail"
     if (container.state === "paused") return "warn"
+    // Proxmox VE hosts normally hold stopped VMs, lab guests, and templates;
+    // render cleanly stopped PVE/LXC guests as calm "idle" instead of spamming
+    // warnings across the hypervisor. Docker, Podman, and KVM keep warning on exit.
+    var rt = String(container.runtime || "")
+    if ((rt === "pve" || rt === "lxc") && container.state === "exited") return "idle"
     if (container.state === "exited" || container.state === "dead") return "warn"
     return "unknown"
+  }
+
+  function runtimeBadgeLabel(container) {
+    var rt = String(container && container.runtime || "docker").toLowerCase()
+    if (rt === "podman") return "PODMAN"
+    if (rt === "lxc") return "LXC"
+    if (rt === "pve") return "PVE"
+    if (rt === "kvm") return "KVM"
+    return "DOCKER"
   }
 
   function containerDetail(container) {
     var parts = []
     if (container.runtime) parts.push(String(container.runtime))
-    if (container.cpuPercent !== null) parts.push("cpu " + container.cpuPercent.toFixed(1) + "%")
-    if (container.memPercent !== null)
+    if (container.cpuPercent !== null && container.cpuPercent !== undefined) parts.push("cpu " + container.cpuPercent.toFixed(1) + "%")
+    if (container.memPercent !== null && container.memPercent !== undefined && container.memUsageBytes !== null)
       parts.push("mem " + formatBytes(container.memUsageBytes) + " (" + container.memPercent.toFixed(0) + "%)")
     if (container.restarts > 0) parts.push(container.restarts + " restarts")
-    if (container.health !== "none") parts.push(container.health)
-    else parts.push(container.state)
+    if (container.health && container.health !== "none") parts.push(container.health)
+    else parts.push(container.status || container.state)
     return parts.join(" · ")
+  }
+
+  function containerTooltip(container) {
+    if (!container) return ""
+    var lines = []
+    lines.push(plain(displayContainerName(container)) + " (" + plain(runtimeBadgeLabel(container)) + ")")
+    if (!privacyMode && container.image) lines.push("Image: " + plain(container.image))
+    lines.push("Status: " + plain(container.status || container.state || "unknown")
+      + (container.health && container.health !== "none" ? " · health " + plain(container.health) : ""))
+    if (container.cpuPercent !== null && container.cpuPercent !== undefined)
+      lines.push("CPU: " + container.cpuPercent.toFixed(1) + "%")
+    if (container.memUsageBytes !== null && container.memLimitBytes !== null && container.memLimitBytes > 0)
+      lines.push("Memory: " + formatBytes(container.memUsageBytes) + " / " + formatBytes(container.memLimitBytes)
+        + (container.memPercent !== null && container.memPercent !== undefined ? " (" + container.memPercent.toFixed(1) + "%)" : ""))
+    else if (container.memLimitBytes !== null && container.memLimitBytes > 0)
+      lines.push("Allocated RAM: " + formatBytes(container.memLimitBytes))
+    if (container.vcpus !== null && container.vcpus !== undefined && container.vcpus > 0)
+      lines.push("vCPUs: " + container.vcpus)
+    if (container.netIo) lines.push("Net I/O: " + plain(container.netIo))
+    if (container.blockIo) lines.push("Block I/O: " + plain(container.blockIo))
+    if (container.pids !== null && container.pids !== undefined) lines.push("PIDs: " + container.pids)
+    if (container.restarts > 0) lines.push("Restarts: " + container.restarts)
+    if (container.oomKilled) lines.push("OOM Killed: yes")
+    return lines.join("\n")
   }
 
   function vmDetail(vm) {
     var parts = []
-    if (vm.memLimitBytes !== null && vm.memLimitBytes > 0) {
-      if (vm.state === "running" && vm.memUsageBytes !== null) {
-        parts.push("mem " + formatBytes(vm.memUsageBytes) + " (" + vm.memPercent.toFixed(0) + "%)")
+    if (vm.vcpus !== null && vm.vcpus !== undefined && vm.vcpus > 0) {
+      parts.push(vm.vcpus + " vCPU")
+    }
+    if (vm.memLimitBytes !== null && vm.memLimitBytes !== undefined && vm.memLimitBytes > 0) {
+      if (vm.state === "running" && vm.memUsageBytes !== null && vm.memUsageBytes !== undefined) {
+        var pctText = (vm.memPercent !== null && vm.memPercent !== undefined && isFinite(vm.memPercent))
+          ? " (" + vm.memPercent.toFixed(0) + "%)" : ""
+        parts.push("mem " + formatBytes(vm.memUsageBytes) + pctText)
       } else {
         parts.push("alloc " + formatBytes(vm.memLimitBytes))
       }
@@ -916,18 +1110,61 @@ Panel {
     return parts.join(" · ")
   }
 
+  function filterWorkloads(list, filterKey) {
+    if (!(list instanceof Array)) return []
+    if (filterKey === "all") return list
+    return list.filter(function(item) {
+      if (!item) return false
+      if (filterKey === "alerts") {
+        var st = containerState(item)
+        return st === "warn" || st === "fail"
+      }
+      return String(item.runtime || "docker") === filterKey
+    })
+  }
+
+  function availableWorkloadFilters() {
+    var counts = { all: containers.length, alerts: 0, docker: 0, podman: 0, lxc: 0, kvm: 0, pve: 0 }
+    for (var i = 0; i < containers.length; i += 1) {
+      var c = containers[i]
+      if (!c) continue
+      var st = containerState(c)
+      if (st === "warn" || st === "fail") counts.alerts += 1
+      var rt = String(c.runtime || "docker")
+      if (counts[rt] !== undefined) counts[rt] += 1
+    }
+    var out = [{ key: "all", label: "All", count: counts.all }]
+    if (counts.alerts > 0) out.push({ key: "alerts", label: "Alerts", count: counts.alerts })
+    var order = [
+      { key: "docker", label: "Docker" },
+      { key: "podman", label: "Podman" },
+      { key: "lxc",    label: "LXC" },
+      { key: "kvm",    label: "KVM" },
+      { key: "pve",    label: "Proxmox" }
+    ]
+    for (var j = 0; j < order.length; j += 1) {
+      if (counts[order[j].key] > 0)
+        out.push({ key: order[j].key, label: order[j].label, count: counts[order[j].key] })
+    }
+    return out
+  }
 
   function summaryFor(hostAlias) {
     if (isHostMuted(hostAlias)) return "pass"
     var device = deviceForTarget(hostAlias)
-    if (!device) return tailnetInitialScanComplete ? "fail" : "unknown"
+    if (!device) return (tailnetInitialScanComplete && tailnetError === "") ? "fail" : "unknown"
     if (device && !device.online) return "fail"
-    if (device && !device.supportsMetrics) return "pass"
+    var worst = "pass"
+    var expiry = keyExpiryInfo(device)
+    if (!isWarningMuted(hostAlias, "tailscale-key-expiry")) {
+      if (expiry.state === "fail") return "fail"
+      if (expiry.state === "warn") worst = "warn"
+    }
+    if (device && !device.supportsMetrics) return worst
     if (hostFetchFailedByHost[hostAlias] === true) return "fail"
     var snap = snapshotsByHost[hostAlias]
     if (!snap) return "unknown"
     if (snap.error) return "fail"
-    var worst = "pass"
     var rows = hostRows(snap.host, null, 0)
     for (var index = 0; index < rows.length; index += 1) {
       if (isWarningMuted(hostAlias, rows[index].id)) continue
@@ -942,6 +1179,101 @@ Panel {
       if (state === "warn") worst = "warn"
     }
     return worst
+  }
+
+  function hostMetricsSummary(hostAlias) {
+    var snap = snapshotsByHost[hostAlias]
+    if (!snap || !snap.host) {
+      return {
+        hasData: false, cpuFrac: 0, cpuLabel: "--", cpuState: "unknown",
+        memFrac: 0, memLabel: "--", memState: "unknown",
+        diskFrac: 0, diskLabel: "--", diskState: "unknown",
+        containersCount: 0, vmsCount: 0, workloadAlerts: 0,
+        rttMs: snap && snap.rttMs ? snap.rttMs : 0, uptimeText: ""
+      }
+    }
+    var info = snap.host
+    var loadPerCore = info.cpuCount > 0 ? info.load5 / info.cpuCount : 0
+    var cpuState = levelFor(loadPerCore, 0.7, 1.0)
+    var liveUtil = liveCpuUtilization(info, previousByHost[hostAlias])
+    var cpuFrac = liveUtil !== null ? liveUtil : Math.min(1, loadPerCore)
+    var cpuLabel = liveUtil !== null
+      ? Math.round(liveUtil * 100) + "%"
+      : info.load5.toFixed(2) + " / " + info.cpuCount + "c"
+
+    var memFrac = info.memTotalBytes > 0 ? (info.memTotalBytes - info.memAvailableBytes) / info.memTotalBytes : 0
+    var memState = levelFor(memFrac, 0.75, 0.85)
+    var memLabel = Math.round(memFrac * 100) + "%"
+
+    var worstDisk = 0
+    var worstDiskState = "pass"
+    var worstDiskLabel = "--"
+    var disks = info.disks instanceof Array ? info.disks : []
+    for (var i = 0; i < disks.length; i += 1) {
+      var d = disks[i]
+      var f = d.totalBytes > 0 ? d.usedBytes / d.totalBytes : 0
+      if (f >= worstDisk || worstDiskLabel === "--") {
+        worstDisk = f
+        worstDiskState = levelFor(f, 0.7, 0.8)
+        worstDiskLabel = Math.round(f * 100) + "%"
+      }
+    }
+
+    var list = snap.containers instanceof Array ? snap.containers : []
+    var cCount = 0
+    var vmCount = 0
+    var alerts = 0
+    for (var j = 0; j < list.length; j += 1) {
+      var rt = String(list[j].runtime || "docker")
+      if (rt === "kvm" || rt === "pve") vmCount += 1
+      else cCount += 1
+      var st = containerState(list[j])
+      if ((st === "warn" || st === "fail") && !isWarningMuted(hostAlias, containerWarningId(list[j])))
+        alerts += 1
+    }
+
+    return {
+      hasData: true,
+      cpuFrac: cpuFrac, cpuLabel: cpuLabel, cpuState: cpuState,
+      memFrac: memFrac, memLabel: memLabel, memState: memState,
+      diskFrac: worstDisk, diskLabel: worstDiskLabel, diskState: worstDiskState,
+      containersCount: cCount, vmsCount: vmCount, workloadAlerts: alerts,
+      rttMs: snap.rttMs || 0,
+      uptimeText: formatUptime(info.uptimeSeconds)
+    }
+  }
+
+  function fleetRollup() {
+    var total = hostList.length
+    var online = 0
+    var critical = 0
+    var warning = 0
+    var healthy = 0
+    var containersTotal = 0
+    var vmsTotal = 0
+    var mutedTotal = 0
+    for (var i = 0; i < hostList.length; i += 1) {
+      var target = hostList[i]
+      var dev = deviceForTarget(target)
+      if (dev && dev.online) online += 1
+      if (isHostMuted(target)) mutedTotal += 1
+      var st = hostIndicatorState(target)
+      if (st === "fail") critical += 1
+      else if (st === "warn") warning += 1
+      else if (st === "pass") healthy += 1
+      var snap = snapshotsByHost[target]
+      if (snap && snap.containers instanceof Array) {
+        for (var j = 0; j < snap.containers.length; j += 1) {
+          var rt = String(snap.containers[j].runtime || "docker")
+          if (rt === "kvm" || rt === "pve") vmsTotal += 1
+          else containersTotal += 1
+        }
+      }
+    }
+    return {
+      total: total, online: online, critical: critical, warning: warning,
+      healthy: healthy, containers: containersTotal, vms: vmsTotal, muted: mutedTotal
+    }
   }
 
   function worstState() {
@@ -1003,13 +1335,32 @@ Panel {
   function selectHost(hostAlias) {
     if (activeHost === hostAlias) return
     activeHost = hostAlias
+    workloadFilter = "all"
+    lastError = (snapshotsByHost[hostAlias] && snapshotsByHost[hostAlias].error) ? snapshotsByHost[hostAlias].error : ""
     writeSelection()
     refreshSelectedHost(false)
+  }
+
+  function selectHostAndView(hostAlias, viewKey) {
+    selectHost(hostAlias)
+    if (viewKey) activeTab = String(viewKey)
   }
 
   function selectDevice(device) {
     if (!device || !isMonitored(device)) return
     selectHost(configuredTarget(device))
+  }
+
+  function setTab(tabKey) {
+    var valid = ["host", "fleet", "nodes", "about"]
+    if (valid.indexOf(tabKey) >= 0) activeTab = tabKey
+  }
+
+  function cycleTab(delta) {
+    var keys = ["host", "fleet", "nodes", "about"]
+    var idx = keys.indexOf(activeTab)
+    if (idx < 0) idx = 0
+    activeTab = keys[(idx + delta + keys.length) % keys.length]
   }
 
   function metricTargets() {
@@ -1066,15 +1417,21 @@ Panel {
       if (!parsed || parsed.schemaVersion !== 1 || !(parsed.devices instanceof Array))
         throw new Error("Unsupported tailnet snapshot")
       tailnetBackendState = String(parsed.backendState || "Unknown")
+      tailnetVersion = String(parsed.version || "")
       tailnetError = String(parsed.error || "")
       tailnetDevices = parsed.devices
       lastTailnetScanAtMs = Date.now()
       tailnetInitialScanComplete = true
+      var selectionChanged = false
       if (!activeDevice || !isMonitored(activeDevice)) {
         var firstReal = monitoredDevices.filter(function(device) { return device.missing !== true })
-        selectHost(firstReal.length > 0 ? configuredTarget(firstReal[0]) : (monitoredDevices.length > 0 ? configuredTarget(monitoredDevices[0]) : ""))
+        var nextHost = firstReal.length > 0 ? configuredTarget(firstReal[0]) : (monitoredDevices.length > 0 ? configuredTarget(monitoredDevices[0]) : "")
+        if (nextHost !== activeHost) {
+          selectionChanged = true
+          selectHost(nextHost)
+        }
       }
-      if (opened && activeDevice && activeDevice.online && activeDevice.supportsMetrics)
+      if (!selectionChanged && opened && activeDevice && activeDevice.online && activeDevice.supportsMetrics)
         refreshSelectedHost(false)
       maybeStartStartupSweep()
     } catch (error) {
@@ -1107,6 +1464,54 @@ Panel {
     statusProcess.running = true
   }
 
+  function seedHistoryFromCache() {
+    var updated = Object.assign({}, historyByHost)
+    var hosts = Object.keys(snapshotsByHost)
+    for (var i = 0; i < hosts.length; i += 1) {
+      var h = hosts[i]
+      if (updated[h] && updated[h].cpu && updated[h].cpu.length > 0) continue
+      var snap = snapshotsByHost[h]
+      if (!snap || !snap.host) continue
+      var info = snap.host
+      var cpuSample = Math.min(1, info.cpuCount > 0 ? info.load5 / info.cpuCount : 0)
+      var memSample = info.memTotalBytes > 0 ? Math.max(0, Math.min(1, (info.memTotalBytes - info.memAvailableBytes) / info.memTotalBytes)) : 0
+      updated[h] = { cpu: [cpuSample], mem: [memSample], rx: [], tx: [] }
+    }
+    historyByHost = updated
+  }
+
+  function recordHistorySample(hostAlias, previous, next) {
+    if (!next || !next.host) return
+    var info = next.host
+    var existing = historyByHost[hostAlias] || { cpu: [], mem: [], rx: [], tx: [] }
+    var nextCpu = existing.cpu.slice(-23)
+    var nextMem = existing.mem.slice(-23)
+    var nextRx = existing.rx.slice(-23)
+    var nextTx = existing.tx.slice(-23)
+
+    var liveUtil = liveCpuUtilization(info, previous)
+    var cpuSample = liveUtil !== null ? liveUtil : Math.min(1, info.cpuCount > 0 ? info.load5 / info.cpuCount : 0)
+    var memSample = info.memTotalBytes > 0 ? Math.max(0, Math.min(1, (info.memTotalBytes - info.memAvailableBytes) / info.memTotalBytes)) : 0
+    nextCpu.push(cpuSample)
+    nextMem.push(memSample)
+
+    if (previous && previous.host && previous.generatedAt && next.generatedAt) {
+      var elapsed = (new Date(next.generatedAt).getTime() - new Date(previous.generatedAt).getTime()) / 1000
+      if (isFinite(elapsed) && elapsed > 0) {
+        var rx = (info.netRxBytes - previous.host.netRxBytes) / elapsed
+        var tx = (info.netTxBytes - previous.host.netTxBytes) / elapsed
+        if (rx >= 0 && tx >= 0) {
+          nextRx.push(rx)
+          nextTx.push(tx)
+        }
+      }
+    }
+
+    var updated = Object.assign({}, historyByHost)
+    updated[hostAlias] = { cpu: nextCpu, mem: nextMem, rx: nextRx, tx: nextTx }
+    historyByHost = updated
+  }
+
   function storeSnapshot(hostAlias, raw) {
     try {
       var parsed = JSON.parse(String(raw || ""))
@@ -1114,6 +1519,7 @@ Panel {
       setHostFetchFailed(hostAlias, String(parsed.error || "") !== "")
       var previous = snapshotsByHost[hostAlias]
       maybeNotify(hostAlias, previous, parsed)
+      recordHistorySample(hostAlias, previous, parsed)
       var previousMap = Object.assign({}, previousByHost)
       if (previous) previousMap[hostAlias] = previous
       previousByHost = previousMap
@@ -1122,9 +1528,12 @@ Panel {
       snapshotsByHost = merged
       scheduleSnapshotCacheWrite()
       if (hostAlias === activeHost) lastError = parsed.error || ""
+      return true
     } catch (error) {
+      setHostFetchFailed(hostAlias, true)
       if (hostAlias === activeHost)
         lastError = "Could not read server status: " + String(error)
+      return false
     }
   }
 
@@ -1189,8 +1598,10 @@ Panel {
     var rows = hostRows(snap.host, null, 0)
     for (var index = 0; index < rows.length; index += 1) {
       if (isWarningMuted(hostAlias, rows[index].id)) continue
-      if (rows[index].state === "fail" || rows[index].state === "warn")
-        problems.push(displayMetricLabel(rows[index]) + " " + Math.round(rows[index].value * 100) + "%")
+      if (rows[index].state === "fail" || rows[index].state === "warn") {
+        var suffix = rows[index].value > 0 ? (" " + Math.round(rows[index].value * 100) + "%") : (" " + displayMetricDetail(rows[index]))
+        problems.push(displayMetricLabel(rows[index]) + suffix)
+      }
     }
     var list = snap.containers instanceof Array ? snap.containers : []
     for (var c = 0; c < list.length; c += 1) {
@@ -1248,14 +1659,31 @@ Panel {
     Quickshell.execDetached(["omarchy-launch-editor", selectionPath])
   }
 
+  function statusJson() {
+    return JSON.stringify({
+      version: root.pluginVersion,
+      opened: root.opened,
+      activeTab: root.activeTab,
+      activeHost: root.activeHost,
+      barState: root.barState,
+      monitoredCount: root.hostList.length,
+      tailnetCount: root.tailnetDevices.length,
+      panelWidth: panel.contentWidth,
+      panelHeight: panel.contentHeight,
+      contentNeeded: Math.round(contentColumn.implicitHeight),
+      availableHeight: Math.round(panel.availableCardHeight),
+      availableWidth: Math.round(panel.availableCardWidth),
+      themeGuard: root.statusColors.themed ? "themed" : "fallback",
+      themeReason: root.statusColors.reason
+    })
+  }
+
   onOpenedChanged: if (opened) {
-    // The shell's Color singleton reads colors.toml once and relies on an IPC
-    // push for theme switches, which this plugin does not receive, so reload
-    // here as well as on the file watch.
     themeColorsFile.reload()
     refreshTailnetIfStale()
     refreshSelectedHost(false)
   }
+
   // Settings can land after component creation; whenever the derived host
   // list changes, repair the active selection and refetch.
   onHostListChanged: {
@@ -1268,37 +1696,41 @@ Panel {
     })
   }
 
-  BarIconButton {
+  // Multi-monitor safe ShellIpc with view switching + live geometry inspection
+  ShellIpc {
+    target: root.ipcTarget
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function tab(name: string): void { root.setTab(String(name || "host")); root.open() }
+    function status(): string { return root.statusJson() }
+  }
+
+  // Theme switches reach Color over IPC rather than through a file watch, so
+  // Color changing is the signal to re-read colors.toml immediately.
+  Connections {
+    target: Commons.Color
+    function onBackgroundChanged() { themeColorsFile.reload() }
+    function onAccentChanged() { themeColorsFile.reload() }
+    function onForegroundChanged() { themeColorsFile.reload() }
+  }
+
+  // ---- Bar Widget (Pulse-series glowing HostChip or classic glyph) --------
+  WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    tooltipText: root.plain(`Tailscale Host Monitor · ${root.barStateText()} · ${root.activeDevice ? root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice) : (root.activeHost ? root.displayHostName(root.activeHost, root.activeHost, null) : "no nodes")}`)
-    iconComponent: Component {
-      Item {
-        Text {
-          textFormat: Text.PlainText
-          anchors.centerIn: parent
-          text: "󰒋"
-          color: root.stateColor(root.barState)
-          font.family: root.fontFamily
-          font.pixelSize: Style.bar.iconFont
-        }
+    labelVisible: false
+    hasVisualContent: true
+    fixedWidth: vertical ? -1 : (root.barStyle === "chip" ? barChip.implicitWidth + Style.space(10) : Style.bar.iconSlot)
+    fixedHeight: vertical ? (root.barStyle === "chip" ? barChip.implicitHeight + Style.space(8) : Style.bar.iconSlot) : -1
+    tooltipText: root.plain(`Tailscale Host Monitor · ${root.barStateText()} · ${root.fleetSummary.online}/${root.fleetSummary.total} online · ${root.activeDevice ? root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice) : (root.activeHost ? root.displayHostName(root.activeHost, root.activeHost, null) : "no nodes")}`)
 
-        Rectangle {
-          anchors.right: parent.right
-          anchors.bottom: parent.bottom
-          width: Style.space(5)
-          height: width
-          radius: width / 2
-          color: root.stateColor(root.barState)
-          border.width: 1
-          border.color: Util.alpha(root.foreground, 0.75)
-        }
-      }
-    }
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) root.refreshAll()
-      // Qt 6.11 synthesizes a context-menu event after delivering a right
+      // Qt 6.11+ synthesizes a context-menu event after delivering a right
       // click. Opening a terminal here can move focus and tear down panel
       // items while Qt is still walking the scene for that event, crashing
       // in QQuickItem::mapToScene(). Let delivery finish before launching.
@@ -1308,8 +1740,112 @@ Panel {
       })
       else root.toggle()
     }
+
+    HostChip {
+      id: barChip
+      visible: root.barStyle === "chip"
+      anchors.centerIn: parent
+      scale: button.pressScale
+      compact: true
+      animate: root.animateChip
+      tint: root.stateColor(root.barState)
+      accentTint: Commons.Color.accent
+      body: Commons.Color.bar.background
+      glint: root.barForeground
+      alertCount: root.fleetSummary.critical + root.fleetSummary.warning
+      activity: root.refreshing || root.tailnetRefreshing ? 0.9 : 0.0
+      bladeA: root.fleetSummary.total > 0 ? root.fleetSummary.online / root.fleetSummary.total : 0.45
+      bladeB: root.fleetSummary.total > 0 ? root.fleetSummary.healthy / root.fleetSummary.total : 0.55
+      bladeC: Math.min(1, (root.fleetSummary.containers + root.fleetSummary.vms) / 16)
+    }
+
+    Item {
+      visible: root.barStyle === "icon"
+      anchors.centerIn: parent
+      width: Style.bar.iconCanvas
+      height: Style.bar.iconCanvas
+      scale: button.pressScale
+
+      Text {
+        textFormat: Text.PlainText
+        anchors.centerIn: parent
+        text: "󰒋"
+        color: root.stateColor(root.barState)
+        font.family: root.fontFamily
+        font.pixelSize: Style.bar.iconFont
+      }
+
+      Rectangle {
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        width: Style.space(5)
+        height: width
+        radius: width / 2
+        color: root.stateColor(root.barState)
+        border.width: 1
+        border.color: Util.alpha(root.foreground, 0.75)
+      }
+    }
   }
 
+  // ---- Shared Pulse Cockpit Primitives ------------------------------------
+  component CockpitTabPill: Rectangle {
+    id: pill
+    required property string tabKey
+    required property string label
+    property int badge: -1
+    readonly property bool selected: root.activeTab === tabKey
+
+    implicitWidth: pillRow.implicitWidth + Style.space(18)
+    implicitHeight: Style.space(28)
+    radius: Style.space(7)
+    color: selected
+      ? Util.alpha(Commons.Color.accent, 0.22)
+      : (pillArea.containsMouse ? root.cardHover : root.card)
+    border.width: 1
+    border.color: selected
+      ? Commons.Color.accent
+      : (pillArea.containsMouse ? Style.hoverBorderColor : root.cardEdge)
+
+    Behavior on color { ColorAnimation { duration: Style.duration(110) } }
+
+    Row {
+      id: pillRow
+      anchors.centerIn: parent
+      spacing: Style.space(5)
+
+      Text {
+        textFormat: Text.PlainText
+        anchors.verticalCenter: parent.verticalCenter
+        text: pill.label
+        color: pill.selected ? root.ink : root.inkDim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: pill.selected
+      }
+
+      Text {
+        visible: pill.badge >= 0
+        textFormat: Text.PlainText
+        anchors.verticalCenter: parent.verticalCenter
+        text: String(pill.badge)
+        color: pill.selected ? Commons.Color.accent : root.inkMuted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
+    }
+
+    MouseArea {
+      id: pillArea
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.setTab(pill.tabKey)
+    }
+  }
+
+  // ---- Popup Telemetry Cockpit (Law 17: Zero Page Scroll) -----------------
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -1323,17 +1859,34 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      onCloseRequested: root.close()
+      blocked: root.activeTab === "nodes" && nodesView.searchFocused
+      onCloseRequested: {
+        if (root.activeTab !== "host") root.setTab("host")
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) {
+        if (dx !== 0) root.cycleTab(dx > 0 ? 1 : -1)
+      }
       onTextKey: function(text) {
         if (text === "r") root.refresh()
         else if (text === "R") root.refreshAll()
         else if (text === "t" || text === "T") root.openTerminal()
         else if (text === "b" || text === "B") root.openBtop()
         else if (text === "e" || text === "E") root.openSettings()
-        else if (text >= "1" && text <= "9") {
+        else if (text === "p" || text === "P") root.sessionPrivacy = !root.sessionPrivacy
+        else if (text === "/") {
+          root.setTab("nodes")
+          Qt.callLater(function() {
+            if (typeof nodesView === "undefined" || !nodesView) return
+            nodesView.focusSearch()
+          })
+        } else if (text >= "1" && text <= "9") {
           var index = parseInt(text, 10) - 1
-          if (index < root.hostList.length) root.selectHost(root.hostList[index])
+          if (index < root.hostList.length) {
+            root.selectHost(root.hostList[index])
+            if (root.activeTab !== "host") root.setTab("host")
+          }
         }
       }
 
@@ -1344,36 +1897,225 @@ Panel {
         anchors.top: parent.top
         spacing: Style.space(10)
 
-          PanelHero {
-            width: parent.width
-            title: root.plain(root.hostInfo
-              ? root.displayHostName(root.activeHost, root.hostInfo.hostname, root.activeDevice)
-              : (root.activeDevice ? root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice) : "No monitored nodes"))
-            meta: root.activeDevice
-              ? `TAILSCALE HOST MONITOR · SELECTED HOST`
-              : "TAILSCALE HOST MONITOR"
-            detail: root.plain(root.activeDevice
-              ? `${root.activeDevice.kind} · ${root.displayDns(root.activeHost, root.activeDevice.dnsName || root.activeHost, root.activeDevice)}`
-              : "Choose which Tailscale nodes this dashboard monitors")
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            iconComponent: Component {
-              Item {
-                implicitWidth: Style.font.display
-                implicitHeight: Style.font.display
+        // ==== ROW 1: Pulse Command Header ====================================
+        Item {
+          id: headerBar
+          width: parent.width
+          height: Style.space(48)
+
+          RowLayout {
+            anchors.fill: parent
+            spacing: Style.space(12)
+
+            // Glowing emblem
+            HostChip {
+              Layout.preferredWidth: Style.space(42)
+              Layout.preferredHeight: Style.space(42)
+              compact: false
+              animate: root.animateChip
+              tint: root.activeHost === ""
+                ? root.dim
+                : root.stateColor(root.activeTab === "host" ? root.hostIndicatorState(root.activeHost) : root.barState)
+              accentTint: Commons.Color.accent
+              body: Commons.Color.popups.background
+              glint: root.ink
+              activity: root.refreshing || root.tailnetRefreshing ? 0.95 : 0.1
+              bladeA: root.cpuMetric ? root.cpuMetric.value : 0.4
+              bladeB: root.memMetric ? root.memMetric.value : 0.5
+              bladeC: root.diskRows.length > 0 ? root.diskRows[0].value : 0.35
+            }
+
+            // Title + identity subtitle
+            ColumnLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(2)
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(8)
 
                 Text {
                   textFormat: Text.PlainText
-                  anchors.centerIn: parent
-                  text: "󰒋"
-                  color: root.activeHost === "" ? root.dim : root.stateColor(root.hostIndicatorState(root.activeHost))
+                  text: root.activeTab === "host"
+                    ? root.plain(root.hostInfo
+                        ? root.displayHostName(root.activeHost, root.hostInfo.hostname, root.activeDevice)
+                        : (root.activeDevice ? root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice) : "Tailscale Host Monitor"))
+                    : (root.activeTab === "fleet"
+                        ? "Fleet Telemetry Matrix"
+                        : (root.activeTab === "nodes" ? "Tailscale Node Manager" : root.pluginName))
+                  color: root.ink
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.display
+                  font.pixelSize: Style.font.heading
+                  font.bold: true
+                  elide: Text.ElideRight
                 }
+
+                // Live status badge
+                Rectangle {
+                  readonly property string badgeState: root.activeTab === "host" && root.activeHost !== ""
+                    ? root.hostIndicatorState(root.activeHost)
+                    : root.barState
+                  readonly property string badgeLabel: !root.startupSweepComplete
+                    ? "SCANNING"
+                    : (root.activeTab === "host" && root.isHostMuted(root.activeHost)
+                        ? "MUTED"
+                        : (badgeState === "fail" ? "CRITICAL" : (badgeState === "warn" ? "WARNING" : (badgeState === "pass" ? "HEALTHY" : "WAITING"))))
+                  Layout.preferredWidth: statusBadgeTxt.implicitWidth + Style.space(12)
+                  Layout.preferredHeight: Style.space(19)
+                  radius: height / 2
+                  color: Util.alpha(root.stateColor(badgeState), 0.18)
+                  border.width: 1
+                  border.color: Util.alpha(root.stateColor(badgeState), 0.52)
+
+                  Text {
+                    id: statusBadgeTxt
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: parent.badgeLabel
+                    color: root.stateColor(parent.badgeState)
+                    font.family: root.fontFamily
+                    font.pixelSize: Math.max(8, Style.font.caption - 1)
+                    font.bold: true
+                    font.letterSpacing: 0.7
+                  }
+                }
+
+                Rectangle {
+                  visible: root.privacyMode
+                  Layout.preferredWidth: privBadgeTxt.implicitWidth + Style.space(10)
+                  Layout.preferredHeight: Style.space(19)
+                  radius: height / 2
+                  color: Util.alpha(Commons.Color.accent, 0.20)
+                  border.width: 1
+                  border.color: Commons.Color.accent
+
+                  Text {
+                    id: privBadgeTxt
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: "PRIVACY"
+                    color: Commons.Color.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Math.max(8, Style.font.caption - 1)
+                    font.bold: true
+                  }
+                }
+
+                Item { Layout.fillWidth: true }
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: root.activeTab === "host" && root.activeDevice
+                  ? root.plain(
+                      (root.hostInfo && root.hostInfo.osName ? root.hostInfo.osName : root.activeDevice.kind)
+                      + (root.hostInfo && root.hostInfo.kernel ? " · " + root.hostInfo.kernel : "")
+                      + " · " + root.displayDns(root.activeHost, root.activeDevice.dnsName || root.activeHost, root.activeDevice)
+                    )
+                  : `${root.fleetSummary.online}/${root.fleetSummary.total} monitored online · ${root.tailnetDevices.length} tailnet nodes`
+                color: root.inkDim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
+            }
+
+            // Tab Switcher
+            Row {
+              spacing: Style.space(4)
+              CockpitTabPill { tabKey: "host";  label: "Host" }
+              CockpitTabPill { tabKey: "fleet"; label: "Fleet"; badge: root.hostList.length }
+              CockpitTabPill { tabKey: "nodes"; label: "Nodes"; badge: root.tailnetDevices.length }
+              CockpitTabPill { tabKey: "about"; label: "About" }
+            }
+
+            // Quick Actions
+            Row {
+              spacing: Style.space(4)
+
+              PanelActionButton {
+                iconText: root.refreshing || root.tailnetRefreshing ? "󰑓" : "󰑐"
+                tooltipText: root.refreshing || root.tailnetRefreshing ? "Refreshing" : "Refresh selected host and Tailscale now (r)"
+                foreground: root.ink
+                enabled: !root.refreshing && !root.tailnetRefreshing
+                onClicked: root.refresh()
+              }
+
+              PanelActionButton {
+                iconText: "󰆍"
+                tooltipText: "SSH terminal (T)"
+                foreground: root.ink
+                enabled: root.activeDevice && root.activeDevice.online
+                onClicked: root.openTerminal()
+              }
+
+              PanelActionButton {
+                iconText: "󰄨"
+                tooltipText: "btop over SSH (B)"
+                foreground: root.ink
+                enabled: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics
+                onClicked: root.openBtop()
+              }
+
+              PanelActionButton {
+                iconText: root.privacyMode ? "󰈉" : "󰈈"
+                tooltipText: root.privacyMode ? "Privacy mask ON (P to toggle)" : "Mask hostnames & IPs for screen sharing (P)"
+                foreground: root.privacyMode ? Commons.Color.accent : root.ink
+                onClicked: root.sessionPrivacy = !root.sessionPrivacy
+              }
+
+              PanelActionButton {
+                iconText: "󰒓"
+                tooltipText: "Edit monitored-node selection (E)"
+                foreground: root.ink
+                onClicked: root.openSettings()
               }
             }
           }
+        }
 
+        PanelSeparator {
+          width: parent.width
+          foreground: root.ink
+          strength: 0.14
+        }
+
+        // ==== ERROR BANNER (visible on any tab when error active) ============
+        Rectangle {
+          id: errorBanner
+          readonly property string errMsg: root.displayError(root.tailnetError !== "" ? root.tailnetError : root.lastError)
+          visible: errMsg !== ""
+          width: parent.width
+          height: errTxt.implicitHeight + Style.space(12)
+          radius: Style.space(7)
+          color: Util.alpha(root.urgent, 0.14)
+          border.width: 1
+          border.color: Util.alpha(root.urgent, 0.50)
+
+          Text {
+            id: errTxt
+            textFormat: Text.PlainText
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(10)
+            text: errorBanner.errMsg
+            color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+        }
+
+        // ==== TAB 1: HOST COCKPIT ============================================
+        Column {
+          id: hostTabBody
+          width: parent.width
+          spacing: Style.space(10)
+          visible: root.activeTab === "host"
+
+          // Monitored Host Rail (chips with drag-to-reorder & right-click SSH)
           Flow {
             id: monitoredFlow
             width: parent.width
@@ -1382,7 +2124,7 @@ Panel {
             PanelSectionHeader {
               width: monitoredFlow.width
               text: "MACHINES · LEFT-CLICK TO INSPECT · RIGHT-CLICK TO SSH"
-              foreground: root.foreground
+              foreground: root.ink
               fontFamily: root.fontFamily
             }
 
@@ -1394,20 +2136,23 @@ Panel {
                 required property var modelData
                 readonly property string target: root.configuredTarget(modelData)
                 readonly property bool active: target === root.activeHost
-                width: monitoredChipContent.implicitWidth + Style.space(20)
+                readonly property string chipState: root.hostIndicatorState(target)
+                width: monitoredChipContent.implicitWidth + Style.space(18)
                 height: monitoredChipContent.implicitHeight + Style.space(10)
                 radius: height / 2
                 color: active
-                  ? Util.alpha(root.stateColor(root.hostIndicatorState(target)), 0.22)
+                  ? Util.alpha(root.stateColor(chipState), 0.22)
                   : (root.dragTargetHost === target
-                    ? Util.alpha(Commons.Color.accent, 0.2)
-                    : Util.alpha(root.foreground, 0.07))
-                border.width: active || root.dragTargetHost === target ? 1 : 0
-                border.color: root.dragTargetHost === target ? Commons.Color.accent : root.stateColor(root.hostIndicatorState(target))
-                opacity: root.draggedHost === target ? 0.18 : (modelData.online ? 1 : 0.7)
+                    ? Util.alpha(Commons.Color.accent, 0.20)
+                    : (monitoredMouse.containsMouse ? root.cardHover : root.card))
+                border.width: 1
+                border.color: root.dragTargetHost === target
+                  ? Commons.Color.accent
+                  : (active ? root.stateColor(chipState) : (chipState === "fail" || chipState === "warn" ? Util.alpha(root.stateColor(chipState), 0.45) : root.cardEdge))
+                opacity: root.draggedHost === target ? 0.18 : (modelData.online ? 1 : 0.72)
                 scale: root.dragTargetHost === target ? 1.05 : 1
 
-                Behavior on scale { NumberAnimation { duration: 90 } }
+                Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
 
                 Row {
                   id: monitoredChipContent
@@ -1419,33 +2164,44 @@ Panel {
                     width: Style.space(7)
                     height: width
                     radius: width / 2
-                    color: root.stateColor(root.hostIndicatorState(target))
+                    color: root.stateColor(parent.parent.chipState)
                   }
 
                   Text {
                     textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
-                    text: root.displayHostName(target, modelData.name, modelData)
-                    color: root.foreground
+                    text: root.displayHostName(parent.parent.target, parent.parent.modelData.name, parent.parent.modelData)
+                    color: root.ink
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
+                    font.bold: parent.parent.active
                   }
 
                   Text {
-                    visible: modelData.missing === true
+                    visible: parent.parent.modelData.missing === true
                     textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
                     text: "· not on tailnet"
-                    color: root.dim
+                    color: root.stateColor("fail")
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Text {
+                    visible: root.isHostMuted(parent.parent.target)
+                    textFormat: Text.PlainText
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "󰂛"
+                    color: root.inkMuted
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
                   }
 
                   Text {
                     textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
                     text: "󰆍"
-                    color: modelData.online ? Commons.Color.accent : root.dim
+                    color: parent.parent.modelData.online ? Commons.Color.accent : root.inkMuted
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
                   }
@@ -1469,6 +2225,7 @@ Panel {
                   property real pressedX: 0
                   property real pressedY: 0
                   anchors.fill: parent
+                  hoverEnabled: true
                   acceptedButtons: Qt.LeftButton | Qt.RightButton
                   cursorShape: dragging ? Qt.ClosedHandCursor : Qt.PointingHandCursor
 
@@ -1521,227 +2278,96 @@ Panel {
                       root.openTerminalFor(parent.target, parent.modelData)
                   }
                 }
-
               }
             }
 
             Rectangle {
               id: manageNodesButton
-              width: manageNodesLabel.implicitWidth + Style.space(18)
-              height: Style.space(28)
+              width: manageNodesLabel.implicitWidth + Style.space(16)
+              height: Style.space(26)
               radius: height / 2
-              color: root.pickerOpen ? Util.alpha(Commons.Color.accent, 0.2) : Util.alpha(root.foreground, 0.07)
-              border.width: root.pickerOpen ? 1 : 0
-              border.color: Commons.Color.accent
+              color: manageNodesMouse.containsMouse ? Util.alpha(Commons.Color.accent, 0.22) : root.card
+              border.width: 1
+              border.color: manageNodesMouse.containsMouse ? Commons.Color.accent : root.cardEdge
 
               Text {
-                textFormat: Text.PlainText
                 id: manageNodesLabel
+                textFormat: Text.PlainText
                 anchors.centerIn: parent
-                text: root.pickerOpen ? "Done" : "+"
-                color: root.pickerOpen ? Commons.Color.accent : root.foreground
+                text: "+ Nodes"
+                color: Commons.Color.accent
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+                font.pixelSize: Style.font.caption
                 font.bold: true
               }
 
               MouseArea {
                 id: manageNodesMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.pickerOpen = !root.pickerOpen
+                onClicked: root.setTab("nodes")
               }
             }
           }
 
-          Column {
-            width: parent.width
-            spacing: Style.space(7)
-            visible: root.pickerOpen
-
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              text: `${root.tailnetDevices.length} Tailscale nodes · click to add or remove · offline nodes remain available`
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            Flow {
-              id: pickerFlow
-              width: parent.width
-              spacing: Style.space(4)
-
-              Repeater {
-                model: root.tailnetDevices
-
-                Rectangle {
-                  required property var modelData
-                  readonly property bool selected: root.isMonitored(modelData)
-                  width: (pickerFlow.width - Style.space(24)) / 7
-                  height: Style.space(34)
-                  radius: height / 2
-                  color: selected ? Util.alpha(Commons.Color.accent, 0.16) : Util.alpha(root.foreground, 0.05)
-                  border.width: selected ? 1 : 0
-                  border.color: Commons.Color.accent
-                  opacity: modelData.online ? 1 : 0.65
-
-                  Row {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(9)
-                    anchors.rightMargin: Style.space(9)
-                    spacing: Style.space(5)
-
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: root.osIcon(modelData.os)
-                      color: modelData.online ? root.stateColor("pass") : root.dim
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                    }
-
-                    Text {
-                      textFormat: Text.PlainText
-                      width: parent.width - Style.space(30)
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: root.displayHostName(root.configuredTarget(modelData), modelData.name, modelData)
-                      color: root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      font.bold: selected
-                      elide: Text.ElideRight
-                    }
-
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: selected ? "✓" : "+"
-                      color: selected ? Commons.Color.accent : root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      font.bold: true
-                    }
-                  }
-
-                  MouseArea {
-                    id: pickerMouse
-                    anchors.fill: parent
-                    acceptedButtons: Qt.LeftButton
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.toggleMonitored(parent.modelData)
-                  }
-                }
-              }
-            }
-          }
-
-          Item {
-            width: parent.width
-            height: Style.space(34)
-            visible: root.activeDevice !== null
-
-            PanelSectionHeader {
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              text: "SELECTED HOST"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
-
-            Row {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(7)
-
-              PanelActionButton {
-                iconText: root.refreshing || root.tailnetRefreshing ? "󰑓" : "󰑐"
-                tooltipText: root.refreshing || root.tailnetRefreshing ? "Refreshing" : "Refresh selected host and Tailscale now (r)"
-                foreground: root.foreground
-                enabled: !root.refreshing && !root.tailnetRefreshing
-                onClicked: root.refresh()
-              }
-
-              PanelActionButton {
-                iconText: "󰆍"
-                tooltipText: "SSH terminal (T)"
-                foreground: root.foreground
-                enabled: root.activeDevice && root.activeDevice.online
-                onClicked: root.openTerminal()
-              }
-
-              PanelActionButton {
-                iconText: "󰄨"
-                tooltipText: "btop over SSH (B)"
-                foreground: root.foreground
-                enabled: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics
-                onClicked: root.openBtop()
-              }
-
-              PanelActionButton {
-                iconText: "󰒓"
-                tooltipText: "Edit monitored-node selection (E)"
-                foreground: root.foreground
-                onClicked: root.openSettings()
-              }
-            }
-          }
-
+          // Selected Host Telemetry Ribbon
           Rectangle {
+            id: statusRibbon
             width: parent.width
-            height: Style.space(94)
-            radius: Style.cornerRadius
-            color: Util.alpha(root.foreground, 0.055)
+            height: Style.space(58)
+            radius: Style.space(10)
+            color: root.wellBg
             border.width: 1
-            border.color: Util.alpha(root.stateColor(root.hostIndicatorState(root.activeHost)), 0.45)
+            border.color: Util.alpha(root.stateColor(root.hostIndicatorState(root.activeHost)), 0.42)
             visible: root.activeDevice !== null
 
             RowLayout {
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
+              anchors.fill: parent
               anchors.leftMargin: Style.space(14)
               anchors.rightMargin: Style.space(14)
-              anchors.topMargin: Style.space(12)
-              spacing: Style.space(18)
+              spacing: Style.space(14)
 
               InfoField {
-                Layout.preferredWidth: Style.space(135)
+                Layout.preferredWidth: Style.space(118)
                 label: "STATUS"
-                value: root.activeDevice && root.activeDevice.missing === true ? "Not on tailnet" : (root.activeDevice && root.activeDevice.online ? "Online" : "Offline")
+                value: root.activeDevice && root.activeDevice.missing === true
+                  ? "Not on tailnet"
+                  : (root.activeDevice && root.activeDevice.online ? "Online" : "Offline")
                 valueColor: root.activeDevice && root.activeDevice.online ? root.stateColor("pass") : root.urgent
               }
 
               InfoField {
-                Layout.fillWidth: true
-                label: "LAST SEEN"
-                value: root.lastSeenText(root.activeDevice)
+                Layout.preferredWidth: Style.space(138)
+                label: root.snapshot && root.snapshot.rttMs ? `LINK · ${root.snapshot.rttMs} ms` : "TAILSCALE LINK"
+                value: root.linkLabel(root.activeDevice)
+                valueColor: root.activeDevice && root.activeDevice.online
+                  ? (root.activeDevice.connectionType === "relay" ? root.stateColor("warn") : root.stateColor("pass"))
+                  : root.inkDim
               }
 
               InfoField {
                 Layout.fillWidth: true
                 readonly property string address: root.primaryIp(root.activeDevice)
-                label: address !== "" && root.copiedValue === address ? "TAILSCALE IP · COPIED" : "TAILSCALE IP · CLICK TO COPY"
+                label: address !== "" && root.copiedValue === address ? "TAILSCALE IP · COPIED" : "TAILSCALE IP · COPY"
                 value: root.displayIp(root.primaryIp(root.activeDevice)) || "Unavailable"
-                valueColor: root.copiedValue === address ? Commons.Color.accent : root.foreground
+                valueColor: address !== "" && root.copiedValue === address ? Commons.Color.accent : root.ink
                 clickable: address !== ""
                 onActivated: root.copyText(address)
               }
 
               InfoField {
                 Layout.fillWidth: true
-                label: "DEVICE"
+                label: root.hostInfo && typeof root.hostInfo.cpuTempC === "number" && isFinite(root.hostInfo.cpuTempC)
+                  ? `DEVICE · ${root.hostInfo.cpuTempC.toFixed(0)}°C`
+                  : "DEVICE"
                 value: root.activeDevice ? root.activeDevice.kind : "Unknown"
               }
 
               InfoField {
                 visible: root.activeDevice && root.activeDevice.missing === true
-                Layout.preferredWidth: Style.space(150)
-                label: "SAVED TARGET · CLICK TO REMOVE"
+                Layout.preferredWidth: Style.space(140)
+                label: "SAVED TARGET · CLICK"
                 value: "Remove"
                 valueColor: root.urgent
                 clickable: true
@@ -1749,196 +2375,804 @@ Panel {
               }
 
               InfoField {
-                Layout.preferredWidth: Style.space(125)
-                label: "HOST ALERTS · CLICK"
+                readonly property int mutedItemCount: root.warningIds(root.activeHost).length
+                Layout.preferredWidth: Style.space(126)
+                label: mutedItemCount > 0 ? `ALERTS · ${mutedItemCount} MUTED` : "HOST ALERTS · CLICK"
                 value: root.isHostMuted(root.activeHost) ? "Muted" : "Active"
-                valueColor: root.isHostMuted(root.activeHost) ? root.dim : root.stateColor("pass")
+                valueColor: root.isHostMuted(root.activeHost) ? root.inkMuted : root.stateColor("pass")
                 clickable: root.activeHost !== ""
                 onActivated: root.toggleHostMute(root.activeHost)
               }
             }
+          }
+
+          // ==== PULSE VITALS DECK (CPU Arc + RAM Arc + Net/System Spark) =====
+          RowLayout {
+            id: vitalsRow
+            width: parent.width
+            spacing: Style.space(8)
+            visible: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && root.hostInfo
+
+            // 1) CPU Telemetry Card
+            Rectangle {
+              id: cpuCard
+              readonly property var m: root.cpuMetric
+              readonly property string mState: m ? String(m.state) : "unknown"
+              readonly property bool mMuted: m ? root.isWarningMuted(root.activeHost, "cpu") : false
+              readonly property bool canMute: mMuted || mState === "warn" || mState === "fail"
+              readonly property real gaugeVal: m ? (m.liveUtil !== null && m.liveUtil !== undefined ? m.liveUtil : m.value) : 0
+              readonly property string gaugeText: m
+                ? (m.liveUtil !== null && m.liveUtil !== undefined
+                    ? Math.round(m.liveUtil * 100) + "%"
+                    : Math.round(((m.rawLoadFrac !== undefined && isFinite(m.rawLoadFrac)) ? m.rawLoadFrac : m.value) * 100) + "%")
+                : "--"
+
+              Layout.fillWidth: true
+              Layout.preferredHeight: Style.space(116)
+              radius: Style.space(10)
+              color: root.card
+              border.width: 1
+              border.color: canMute ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.margins: Style.space(10)
+                spacing: Style.space(10)
+
+                ArcGauge {
+                  Layout.preferredWidth: Style.space(82)
+                  Layout.preferredHeight: Style.space(92)
+                  value: cpuCard.gaugeVal
+                  centerText: cpuCard.gaugeText
+                  label: cpuCard.m && cpuCard.m.liveUtil !== null ? "CPU" : "LOAD"
+                  subText: root.hostInfo ? `${root.hostInfo.cpuCount} cores` : ""
+                  warnAt: 0.70
+                  failAt: 1.00
+                  stateColor: root.stateColor(cpuCard.mState)
+                  warnColor: root.statusColors.warn
+                  failColor: root.statusColors.fail
+                  ink: root.ink
+                  inkDim: root.inkDim
+                  fontFamily: root.fontFamily
+                }
+
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  Layout.fillHeight: true
+                  spacing: Style.space(4)
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "CPU LOAD"
+                      color: root.inkMuted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      font.letterSpacing: 0.8
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                      visible: root.hostInfo && typeof root.hostInfo.cpuTempC === "number" && isFinite(root.hostInfo.cpuTempC)
+                      textFormat: Text.PlainText
+                      text: root.hostInfo && typeof root.hostInfo.cpuTempC === "number" && isFinite(root.hostInfo.cpuTempC) ? `${root.hostInfo.cpuTempC.toFixed(0)}°C` : ""
+                      color: root.hostInfo && typeof root.hostInfo.cpuTempC === "number" && root.hostInfo.cpuTempC >= 85 ? root.stateColor("warn") : root.inkDim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                    Text {
+                      visible: cpuCard.canMute
+                      textFormat: Text.PlainText
+                      text: cpuCard.mMuted ? "MUTED" : "MUTE"
+                      color: cpuCard.mMuted ? root.inkMuted : root.stateColor(cpuCard.mState)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: root.hostInfo
+                      ? `1m ${root.hostInfo.load1.toFixed(2)} · 5m ${root.hostInfo.load5.toFixed(2)} · 15m ${root.hostInfo.load15.toFixed(2)}`
+                      : ""
+                    color: root.ink
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+
+                  Sparkline {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: Style.space(32)
+                    values: root.activeHistory.cpu
+                    minVal: 0
+                    maxVal: 1
+                    strokeColor: root.stateColor(cpuCard.mState)
+                    gridColor: root.rule
+                  }
+                }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                acceptedButtons: cpuCard.canMute ? Qt.LeftButton : Qt.NoButton
+                cursorShape: cpuCard.canMute ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.toggleWarningMute(root.activeHost, "cpu")
+              }
+            }
+
+            // 2) Memory Telemetry Card
+            Rectangle {
+              id: memCard
+              readonly property var m: root.memMetric
+              readonly property string mState: m ? String(m.state) : "unknown"
+              readonly property bool mMuted: m ? root.isWarningMuted(root.activeHost, "mem") : false
+              readonly property bool canMute: mMuted || mState === "warn" || mState === "fail"
+              readonly property real memVal: m ? m.value : 0
+
+              Layout.fillWidth: true
+              Layout.preferredHeight: Style.space(116)
+              radius: Style.space(10)
+              color: root.card
+              border.width: 1
+              border.color: canMute ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.margins: Style.space(10)
+                spacing: Style.space(10)
+
+                ArcGauge {
+                  Layout.preferredWidth: Style.space(82)
+                  Layout.preferredHeight: Style.space(92)
+                  value: memCard.memVal
+                  centerText: Math.round(memCard.memVal * 100) + "%"
+                  label: "RAM"
+                  subText: root.hostInfo ? root.formatBytes(root.hostInfo.memTotalBytes) : ""
+                  warnAt: 0.75
+                  failAt: 0.85
+                  stateColor: root.stateColor(memCard.mState)
+                  warnColor: root.statusColors.warn
+                  failColor: root.statusColors.fail
+                  ink: root.ink
+                  inkDim: root.inkDim
+                  fontFamily: root.fontFamily
+                }
+
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  Layout.fillHeight: true
+                  spacing: Style.space(4)
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "MEMORY"
+                      color: root.inkMuted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      font.letterSpacing: 0.8
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                      visible: root.hostInfo && root.hostInfo.swapUsedBytes > 0
+                      textFormat: Text.PlainText
+                      text: root.hostInfo ? `swap ${root.formatBytes(root.hostInfo.swapUsedBytes)}` : ""
+                      color: root.inkDim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                    Text {
+                      visible: memCard.canMute
+                      textFormat: Text.PlainText
+                      text: memCard.mMuted ? "MUTED" : "MUTE"
+                      color: memCard.mMuted ? root.inkMuted : root.stateColor(memCard.mState)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: root.hostInfo
+                      ? `${root.formatBytes(root.hostInfo.memTotalBytes - root.hostInfo.memAvailableBytes)} / ${root.formatBytes(root.hostInfo.memTotalBytes)}`
+                      : ""
+                    color: root.ink
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+
+                  Sparkline {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: Style.space(32)
+                    values: root.activeHistory.mem
+                    minVal: 0
+                    maxVal: 1
+                    strokeColor: root.stateColor(memCard.mState)
+                    gridColor: root.rule
+                  }
+                }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                acceptedButtons: memCard.canMute ? Qt.LeftButton : Qt.NoButton
+                cursorShape: memCard.canMute ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.toggleWarningMute(root.activeHost, "mem")
+              }
+            }
+
+            // 3) Network & System Health Card
+            Rectangle {
+              id: netSysCard
+              readonly property var sm: root.systemdMetric
+              readonly property bool smMuted: sm ? root.isWarningMuted(root.activeHost, "systemd-failed") : false
+
+              Layout.fillWidth: true
+              Layout.preferredHeight: Style.space(116)
+              radius: Style.space(10)
+              color: root.card
+              border.width: 1
+              border.color: sm ? Util.alpha(root.stateColor("warn"), 0.58) : root.cardEdge
+
+              ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: Style.space(10)
+                spacing: Style.space(4)
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "NETWORK · SYSTEM"
+                    color: root.inkMuted
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    font.letterSpacing: 0.8
+                  }
+
+                  Item { Layout.fillWidth: true }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.hostInfo ? `up ${root.formatUptime(root.hostInfo.uptimeSeconds)}` : ""
+                    color: root.stateColor("pass")
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  Layout.fillWidth: true
+                  text: root.netMetric ? root.netMetric.detail : ""
+                  color: root.ink
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+
+                Sparkline {
+                  Layout.fillWidth: true
+                  Layout.fillHeight: true
+                  Layout.minimumHeight: Style.space(32)
+                  values: root.activeHistory.rx
+                  secondaryValues: root.activeHistory.tx
+                  autoScale: true
+                  emptyLabel: "awaiting rate sample"
+                  strokeColor: root.stateColor("pass")
+                  secondaryColor: Commons.Color.accent
+                  gridColor: root.rule
+                  fontFamily: root.fontFamily
+                  mutedColor: root.inkMuted
+                }
+
+                // Systemd status or Key expiry line
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Rectangle {
+                    visible: netSysCard.sm !== null
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(20)
+                    radius: Style.space(5)
+                    color: Util.alpha(root.stateColor("warn"), 0.16)
+                    border.width: 1
+                    border.color: Util.alpha(root.stateColor("warn"), 0.50)
+
+                    RowLayout {
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      spacing: Style.space(4)
+
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        text: netSysCard.sm ? root.displayMetricDetail(netSysCard.sm) : ""
+                        color: root.stateColor("warn")
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: netSysCard.smMuted ? "MUTED" : "MUTE"
+                        color: netSysCard.smMuted ? root.inkMuted : root.stateColor("warn")
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
+                    }
+
+                    MouseArea {
+                      id: systemdMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleWarningMute(root.activeHost, "systemd-failed")
+
+                      PanelToolTip {
+                        visible: systemdMouse.containsMouse && netSysCard.sm !== null
+                        text: netSysCard.sm ? root.displayMetricTooltip(netSysCard.sm) : ""
+                      }
+                    }
+                  }
+
+                  Text {
+                    visible: netSysCard.sm === null
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: {
+                      var exp = root.keyExpiryInfo(root.activeDevice)
+                      if (exp.text !== "" && exp.state !== "pass") return exp.text
+                      return root.hostInfo && root.hostInfo.kernel ? `kernel ${root.hostInfo.kernel}` : "systemd clean"
+                    }
+                    color: {
+                      var exp = root.keyExpiryInfo(root.activeDevice)
+                      return exp.state !== "pass" ? root.stateColor(exp.state) : root.inkDim
+                    }
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                  }
+                }
+              }
+            }
+          }
+
+          // ==== STORAGE POOLS STRIP (grouped btrfs + ZFS + local disks) ======
+          Column {
+            id: storageSection
+            width: parent.width
+            spacing: Style.space(6)
+            visible: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && root.hostInfo && root.diskRows.length > 0
+
+            PanelSectionHeader {
+              text: `STORAGE POOLS · ${root.diskRows.length}`
+              foreground: root.ink
+              fontFamily: root.fontFamily
+            }
+
+            // Bounded in-place scroller ONLY if a host has >8 distinct storage pools
+            Item {
+              width: parent.width
+              height: Math.min(diskFlow.implicitHeight, Style.space(136))
+              clip: true
+
+              Flickable {
+                id: diskFlick
+                anchors.fill: parent
+                contentWidth: width
+                contentHeight: diskFlow.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+
+                WheelHandler {
+                  onWheel: function(event) {
+                    if (diskFlick.contentHeight > diskFlick.height)
+                      Util.wheelScroll(diskFlick, event, Style.space(68))
+                  }
+                }
+
+                Flow {
+                  id: diskFlow
+                  width: diskFlick.width - (diskFlick.contentHeight > diskFlick.height ? Style.space(8) : 0)
+                  spacing: Style.space(6)
+                  readonly property int cols: width >= Style.space(800) ? 4 : (width >= Style.space(520) ? 3 : 2)
+
+                  Repeater {
+                    model: root.diskRows
+
+                    MetricTile {
+                      required property var modelData
+                      width: Math.floor((diskFlow.width - Style.space(6) * (diskFlow.cols - 1)) / diskFlow.cols)
+                      metric: modelData
+                      hostAlias: root.activeHost
+                      allowMute: true
+                    }
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: diskFlick.contentHeight > diskFlick.height + 1
+                anchors.right: parent.right
+                width: Style.space(3)
+                radius: width / 2
+                y: (diskFlick.contentY / Math.max(1, diskFlick.contentHeight)) * parent.height
+                height: Math.max(Style.space(18), (diskFlick.height / Math.max(1, diskFlick.contentHeight)) * parent.height)
+                color: Util.alpha(root.ink, 0.28)
+              }
+            }
+          }
+
+          // Loading placeholder for online Linux host with no cached snapshot yet
+          Rectangle {
+            width: parent.width
+            height: Style.space(58)
+            radius: Style.space(10)
+            color: root.card
+            border.width: 1
+            border.color: root.cardEdge
+            visible: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && !root.hostInfo
 
             Text {
               textFormat: Text.PlainText
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.bottom: parent.bottom
-              anchors.leftMargin: Style.space(14)
-              anchors.rightMargin: Style.space(14)
-              anchors.bottomMargin: Style.space(9)
-              text: root.startupSweepComplete
-                ? `Scan cadence · selected ${root.cadenceText(root.hostScanIntervalSec)} · Tailscale ${root.cadenceText(root.tailnetScanIntervalSec)} · all monitored ${root.cadenceText(root.allHostsScanIntervalSec)}`
-                : `${root.startupProgressText()} · sequential SSH · 2s between hosts`
-              color: root.dim
+              anchors.centerIn: parent
+              text: root.refreshing
+                ? `Collecting telemetry from ${root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice)}…`
+                : "Host telemetry is not available yet. Press r to scan."
+              color: root.inkDim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
+              font.pixelSize: Style.font.bodySmall
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            width: parent.width
-            text: root.displayError(root.tailnetError !== "" ? root.tailnetError : root.lastError)
-            visible: text !== ""
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-          }
-
+          // ==== WORKLOADS DECK (Containers + Virtual Machines, in-place bounded) ====
           Column {
+            id: workloadsSection
             width: parent.width
-            spacing: Style.space(8)
-            visible: !root.pickerOpen && root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && root.hostInfo
+            spacing: Style.space(6)
+            visible: root.activeDevice && (root.appContainers.length > 0 || root.virtualMachines.length > 0)
 
-            PanelSectionHeader {
-              text: `HOST OVERVIEW · UP ${root.formatUptime(root.hostInfo ? root.hostInfo.uptimeSeconds : 0)}`
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            // Header + runtime filter pills
+            Item {
+              width: parent.width
+              height: Style.space(24)
+
+              PanelSectionHeader {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  var parts = []
+                  if (root.appContainers.length > 0) parts.push(`CONTAINERS · ${root.appContainers.length}`)
+                  if (root.virtualMachines.length > 0) parts.push(`VIRTUAL MACHINES · ${root.virtualMachines.length}`)
+                  return parts.join("   |   ")
+                }
+                foreground: root.ink
+                fontFamily: root.fontFamily
+              }
+
+              Row {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(4)
+                visible: root.availableWorkloadFilters().length > 2
+
+                Repeater {
+                  model: root.availableWorkloadFilters()
+
+                  Rectangle {
+                    id: wfPill
+                    required property var modelData
+                    readonly property bool active: root.workloadFilter === modelData.key
+                    width: wfRow.implicitWidth + Style.space(12)
+                    height: Style.space(22)
+                    radius: Style.space(5)
+                    color: active ? Util.alpha(Commons.Color.accent, 0.22) : (wfMouse.containsMouse ? root.cardHover : root.card)
+                    border.width: 1
+                    border.color: active ? Commons.Color.accent : root.cardEdge
+
+                    Row {
+                      id: wfRow
+                      anchors.centerIn: parent
+                      spacing: Style.space(4)
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: wfPill.modelData.label
+                        color: wfPill.active ? root.ink : root.inkDim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: wfPill.active
+                      }
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: String(wfPill.modelData.count)
+                        color: wfPill.active ? Commons.Color.accent : root.inkMuted
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
+                    }
+
+                    MouseArea {
+                      id: wfMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.workloadFilter = wfPill.modelData.key
+                    }
+                  }
+                }
+              }
             }
 
-            Flow {
-              id: hostMetricFlow
+            // Bounded in-place scrollable workload container (Law 17 strict!)
+            Item {
+              id: workloadViewport
+              readonly property real fixedOverhead: headerBar.height
+                + (errorBanner.visible ? errorBanner.height + Style.space(10) : 0)
+                + monitoredFlow.implicitHeight
+                + statusRibbon.height
+                + (vitalsRow.visible ? vitalsRow.implicitHeight + Style.space(10) : 0)
+                + (storageSection.visible ? storageSection.implicitHeight + Style.space(10) : 0)
+                + Style.space(116)
+              readonly property real budgetHeight: Math.max(Style.space(116), Math.min(Style.space(320), root.availableViewportHeight - fixedOverhead))
+
               width: parent.width
-              spacing: Style.space(8)
+              height: Math.min(workloadCol.implicitHeight, budgetHeight)
+              clip: true
 
-              Repeater {
-                model: root.hostRows(root.hostInfo, root.previousByHost[root.activeHost], root.elapsedSince(root.activeHost))
+              Flickable {
+                id: workloadFlick
+                anchors.fill: parent
+                contentWidth: width
+                contentHeight: workloadCol.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
 
-                MetricTile {
-                  required property var modelData
-                  width: (hostMetricFlow.width - Style.space(24)) / 4
-                  metric: modelData
-                  hostAlias: root.activeHost
-                  allowMute: true
+                WheelHandler {
+                  onWheel: function(event) {
+                    if (workloadFlick.contentHeight > workloadFlick.height)
+                      Util.wheelScroll(workloadFlick, event, Style.space(56))
+                  }
                 }
+
+                Column {
+                  id: workloadCol
+                  width: workloadFlick.width - (workloadFlick.contentHeight > workloadFlick.height ? Style.space(8) : 0)
+                  spacing: Style.space(8)
+
+                  // Containers section (Docker, Podman, LXC)
+                  Column {
+                    width: parent.width
+                    spacing: Style.space(5)
+                    visible: root.filteredAppContainers.length > 0
+
+                    PanelSectionHeader {
+                      visible: root.filteredVirtualMachines.length > 0
+                      text: `CONTAINERS · ${root.filteredAppContainers.length}`
+                      foreground: root.inkDim
+                      fontFamily: root.fontFamily
+                    }
+
+                    Flow {
+                      id: containerFlow
+                      width: parent.width
+                      spacing: Style.space(6)
+                      readonly property int columns: width >= Style.space(820)
+                        ? (root.filteredAppContainers.length > 12 ? 4 : 3)
+                        : (width >= Style.space(540) ? 2 : 1)
+
+                      Repeater {
+                        model: root.filteredAppContainers
+
+                        ContainerTile {
+                          required property var modelData
+                          width: Math.floor((containerFlow.width - Style.space(6) * (containerFlow.columns - 1)) / containerFlow.columns)
+                          container: modelData
+                        }
+                      }
+                    }
+                  }
+
+                  // Virtual Machines section (KVM/libvirt, Proxmox VE)
+                  Column {
+                    width: parent.width
+                    spacing: Style.space(5)
+                    visible: root.filteredVirtualMachines.length > 0
+
+                    PanelSectionHeader {
+                      visible: root.filteredAppContainers.length > 0
+                      text: `VIRTUAL MACHINES · ${root.filteredVirtualMachines.length}`
+                      foreground: root.inkDim
+                      fontFamily: root.fontFamily
+                    }
+
+                    Flow {
+                      id: vmFlow
+                      width: parent.width
+                      spacing: Style.space(6)
+                      readonly property int columns: width >= Style.space(820)
+                        ? (root.filteredVirtualMachines.length > 12 ? 4 : 3)
+                        : (width >= Style.space(540) ? 2 : 1)
+
+                      Repeater {
+                        model: root.filteredVirtualMachines
+
+                        VmTile {
+                          required property var modelData
+                          width: Math.floor((vmFlow.width - Style.space(6) * (vmFlow.columns - 1)) / vmFlow.columns)
+                          vm: modelData
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: workloadFlick.contentHeight > workloadFlick.height + 1
+                anchors.right: parent.right
+                width: Style.space(3)
+                radius: width / 2
+                y: (workloadFlick.contentY / Math.max(1, workloadFlick.contentHeight)) * parent.height
+                height: Math.max(Style.space(20), (workloadFlick.height / Math.max(1, workloadFlick.contentHeight)) * parent.height)
+                color: Util.alpha(root.ink, 0.28)
               }
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            width: parent.width
-            visible: !root.pickerOpen && root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && !root.hostInfo
-            text: root.refreshing
-              ? `Loading ${root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice)} host information…`
-              : "Host information is not available yet."
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-          }
-
+          // ==== NON-LINUX / OFFLINE NODE INFO DECK ===========================
           Column {
             width: parent.width
-            spacing: Style.space(8)
-            visible: !root.pickerOpen && root.activeDevice && root.appContainers.length > 0
+            spacing: Style.space(6)
+            visible: root.activeDevice && (!root.activeDevice.online || !root.activeDevice.supportsMetrics)
 
             PanelSectionHeader {
-              text: `CONTAINERS · ${root.appContainers.length}`
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
-
-            Flow {
-              id: containerFlow
-              width: parent.width
-              spacing: Style.space(8)
-              readonly property int columns: root.appContainers.length > 20 ? 6 : (root.appContainers.length > 9 ? 4 : 3)
-
-              Repeater {
-                model: root.appContainers
-
-                ContainerTile {
-                  required property var modelData
-                  width: (containerFlow.width - Style.space(8) * (containerFlow.columns - 1)) / containerFlow.columns
-                  container: modelData
-                }
-              }
-            }
-          }
-
-          Column {
-            width: parent.width
-            spacing: Style.space(8)
-            visible: !root.pickerOpen && root.activeDevice && root.virtualMachines.length > 0
-
-            PanelSectionHeader {
-              text: `VIRTUAL MACHINES · ${root.virtualMachines.length}`
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
-
-            Flow {
-              id: vmFlow
-              width: parent.width
-              spacing: Style.space(8)
-              readonly property int columns: root.virtualMachines.length > 20 ? 6 : (root.virtualMachines.length > 9 ? 4 : 3)
-
-              Repeater {
-                model: root.virtualMachines
-
-                VmTile {
-                  required property var modelData
-                  width: (vmFlow.width - Style.space(8) * (vmFlow.columns - 1)) / vmFlow.columns
-                  vm: modelData
-                }
-              }
-            }
-          }
-
-          Column {
-            width: parent.width
-            spacing: Style.space(8)
-            visible: !root.pickerOpen && root.activeDevice && (!root.activeDevice.online || !root.activeDevice.supportsMetrics)
-
-            PanelSectionHeader {
-              text: "AVAILABLE HOST INFO"
-              foreground: root.foreground
+              text: "AVAILABLE TAILSCALE INFO"
+              foreground: root.ink
               fontFamily: root.fontFamily
             }
 
             Flow {
               id: availableInfoFlow
               width: parent.width
-              spacing: Style.space(8)
+              spacing: Style.space(6)
+              readonly property int cols: width >= Style.space(660) ? 3 : 2
 
               Repeater {
                 model: root.tailnetRows(root.activeDevice)
 
                 MetricTile {
                   required property var modelData
-                  width: (availableInfoFlow.width - Style.space(16)) / 3
+                  width: Math.floor((availableInfoFlow.width - Style.space(6) * (availableInfoFlow.cols - 1)) / availableInfoFlow.cols)
                   metric: modelData
+                  hostAlias: root.activeHost
+                  allowMute: String(modelData && modelData.id || "") === "tailscale-key-expiry"
                 }
               }
             }
           }
 
+          // Empty monitored-fleet call-to-action
+          Rectangle {
+            visible: root.activeDevice === null
+            width: parent.width
+            height: Style.space(92)
+            radius: Style.space(10)
+            color: root.card
+            border.width: 1
+            border.color: root.cardEdge
+
+            Column {
+              anchors.centerIn: parent
+              spacing: Style.space(6)
+
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: "No monitored nodes selected yet"
+                color: root.ink
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: true
+              }
+
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: "Click + Nodes or open the Nodes tab to choose machines from your Tailscale network."
+                color: root.inkDim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+        }
+
+        // ==== TAB 2: FLEET TELEMETRY MATRIX ==================================
+        FleetView {
+          id: fleetView
+          visible: root.activeTab === "fleet"
+          width: parent.width
+          host: root
+          maxBodyHeight: Math.max(Style.space(260), root.availableViewportHeight - Style.space(132))
+        }
+
+        // ==== TAB 3: TAILSCALE NODE MANAGER ==================================
+        NodesView {
+          id: nodesView
+          visible: root.activeTab === "nodes"
+          width: parent.width
+          host: root
+          maxBodyHeight: Math.max(Style.space(260), root.availableViewportHeight - Style.space(132))
+        }
+
+        // ==== TAB 4: ABOUT & DIAGNOSTICS =====================================
+        AboutView {
+          id: aboutView
+          visible: root.activeTab === "about"
+          width: parent.width
+          host: root
+        }
+
+        // ==== FOOTER BAR: Cadence + Snapshot Timestamp + About Links =========
+        Item {
+          width: parent.width
+          height: Style.space(18)
+
           Text {
             textFormat: Text.PlainText
-            width: parent.width
-            text: snapshot.generatedAt
-              ? `Cached host data · updated ${new Date(snapshot.generatedAt).toLocaleTimeString()}${root.refreshing && root.fetchHost === root.activeHost ? " · refreshing in background…" : ""}`
-              : ""
-            visible: !root.pickerOpen && text !== "" && root.activeDevice && root.activeDevice.supportsMetrics
-            color: root.dim
+            anchors.left: parent.left
+            anchors.right: aboutRow.left
+            anchors.rightMargin: Style.space(12)
+            anchors.verticalCenter: parent.verticalCenter
+            text: !root.startupSweepComplete
+              ? `${root.startupProgressText()} · sequential SSH · 2s pacing`
+              : (root.snapshot && root.snapshot.generatedAt && root.activeTab === "host" && root.activeDevice && root.activeDevice.supportsMetrics
+                  ? `Updated ${new Date(root.snapshot.generatedAt).toLocaleTimeString()}${root.refreshing && root.fetchHost === root.activeHost ? " · refreshing…" : ""} · cadence ${root.cadenceText(root.hostScanIntervalSec)} / ${root.cadenceText(root.tailnetScanIntervalSec)} / ${root.cadenceText(root.allHostsScanIntervalSec)}`
+                  : `Cadence · host ${root.cadenceText(root.hostScanIntervalSec)} · tailnet ${root.cadenceText(root.tailnetScanIntervalSec)} · sweep ${root.cadenceText(root.allHostsScanIntervalSec)}`)
+            color: root.inkMuted
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
-            horizontalAlignment: Text.AlignRight
+            elide: Text.ElideRight
           }
 
-          // About line: the plugin's own identity, parked on the last row so it
-          // is findable without competing with host telemetry for attention.
           Row {
+            id: aboutRow
             anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
 
             Text {
               text: `${root.pluginName} ${root.pluginVersion}`
               textFormat: Text.PlainText
-              color: root.dim
+              color: root.inkMuted
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -1946,7 +3180,7 @@ Panel {
             Text {
               text: "·"
               textFormat: Text.PlainText
-              color: root.dim
+              color: root.inkMuted
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -1959,7 +3193,7 @@ Panel {
             Text {
               text: "·"
               textFormat: Text.PlainText
-              color: root.dim
+              color: root.inkMuted
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -1970,53 +3204,56 @@ Panel {
             }
           }
         }
+      }
 
-        Rectangle {
-          id: hostDragGhost
-          visible: root.draggedHost !== ""
-          readonly property point pointer: monitoredFlow.mapToItem(
-            keyCatcher, root.dragPointerX, root.dragPointerY)
-          x: pointer.x - width / 2
-          y: pointer.y - height / 2
-          width: Math.max(root.dragGhostWidth, dragGhostContent.implicitWidth + Style.space(20))
-          height: Math.max(root.dragGhostHeight, dragGhostContent.implicitHeight + Style.space(10))
-          radius: height / 2
-          color: Util.alpha(Commons.Color.accent, 0.32)
-          border.width: 2
-          border.color: Commons.Color.accent
-          rotation: -2
-          scale: visible ? 1.06 : 0.96
-          z: 200
+      // Floating drag ghost for monitored host chips
+      Rectangle {
+        id: hostDragGhost
+        visible: root.draggedHost !== ""
+        readonly property point pointer: monitoredFlow.mapToItem(
+          keyCatcher, root.dragPointerX, root.dragPointerY)
+        x: pointer.x - width / 2
+        y: pointer.y - height / 2
+        width: Math.max(root.dragGhostWidth, dragGhostContent.implicitWidth + Style.space(20))
+        height: Math.max(root.dragGhostHeight, dragGhostContent.implicitHeight + Style.space(10))
+        radius: height / 2
+        color: Util.alpha(Commons.Color.accent, 0.32)
+        border.width: 2
+        border.color: Commons.Color.accent
+        rotation: -2
+        scale: visible ? 1.06 : 0.96
+        z: 200
 
-          Behavior on scale { NumberAnimation { duration: 80 } }
+        Behavior on scale { NumberAnimation { duration: Style.duration(80) } }
 
-          Row {
-            id: dragGhostContent
-            anchors.centerIn: parent
-            spacing: Style.space(5)
+        Row {
+          id: dragGhostContent
+          anchors.centerIn: parent
+          spacing: Style.space(5)
 
-            Rectangle {
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(8)
-              height: width
-              radius: width / 2
-              color: root.stateColor(root.hostIndicatorState(root.draggedHost))
-            }
+          Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(8)
+            height: width
+            radius: width / 2
+            color: root.stateColor(root.hostIndicatorState(root.draggedHost))
+          }
 
-            Text {
-              textFormat: Text.PlainText
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.draggedHostName
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              font.bold: true
-            }
+          Text {
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.draggedHostName
+            color: root.ink
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
           }
         }
       }
     }
+  }
 
+  // ---- Processes & File Watchers (Bounded SplitParser streams only) -------
   Process {
     id: statusProcess
     stdout: SplitParser {
@@ -2040,15 +3277,17 @@ Panel {
     }
     onExited: function(exitCode) {
       statusKillTimer.stop()
-      root.processError = root.processError.trim()
-      if (root.processOutput !== "") root.storeSnapshot(root.fetchHost, root.processOutput)
       var completedHost = root.fetchHost
+      var rawOut = root.processOutput
+      var rawErr = root.processError.trim()
+      root.processError = rawErr
+      var storedOk = rawOut !== "" ? root.storeSnapshot(completedHost, rawOut) : false
       Qt.callLater(function() {
         if (typeof root === "undefined" || !root || typeof root.finishStartupHost !== "function") return
-        if (exitCode !== 0 || root.processOutput === "") {
+        if (exitCode !== 0 || rawOut === "" || !storedOk) {
           root.setHostFetchFailed(completedHost, true)
-          if (completedHost === root.activeHost)
-            root.lastError = root.processError || ("server-status exited " + exitCode + " with no output")
+          if (completedHost === root.activeHost && (exitCode !== 0 || rawOut === ""))
+            root.lastError = rawErr || ("server-status exited " + exitCode + " with no output")
         }
         root.finishStartupHost(completedHost)
         root.fetchHost = ""
@@ -2061,9 +3300,7 @@ Panel {
   }
 
   // Locates the bun runtime once, before any backend spawn. /bin/sh always
-  // exists, so the probe itself cannot fail to start. Output is capped at the
-  // parser, the child runs under `timeout -k`, and the result is trusted only
-  // on exit 0 with a single absolute path.
+  // exists, so the probe itself cannot fail to start.
   Process {
     id: runtimeProbe
     stdout: SplitParser {
@@ -2222,10 +3459,12 @@ Panel {
     onTriggered: tailnetProcess.signal(9)
   }
 
+  // ---- Inline Cockpit Components ------------------------------------------
   component InfoField: Item {
+    id: infoField
     required property string label
     required property string value
-    property color valueColor: root.foreground
+    property color valueColor: root.ink
     property bool clickable: false
     signal activated()
     implicitHeight: infoFieldContent.implicitHeight
@@ -2234,26 +3473,28 @@ Panel {
       id: infoFieldContent
       anchors.left: parent.left
       anchors.right: parent.right
-      spacing: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(2)
 
       Text {
         textFormat: Text.PlainText
         width: parent.width
-        text: label
-        color: root.dim
+        text: infoField.label
+        color: root.inkMuted
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Math.max(9, Style.font.caption)
         font.bold: true
+        font.letterSpacing: 0.6
         elide: Text.ElideRight
       }
 
       Text {
         textFormat: Text.PlainText
         width: parent.width
-        text: value
-        color: valueColor
+        text: infoField.value
+        color: infoField.valueColor
         font.family: root.fontFamily
-        font.pixelSize: Style.font.body
+        font.pixelSize: Style.font.bodySmall
         font.bold: true
         elide: Text.ElideRight
       }
@@ -2261,9 +3502,9 @@ Panel {
 
     MouseArea {
       anchors.fill: parent
-      enabled: parent.clickable
+      enabled: infoField.clickable
       cursorShape: Qt.PointingHandCursor
-      onClicked: parent.activated()
+      onClicked: infoField.activated()
     }
   }
 
@@ -2278,11 +3519,11 @@ Panel {
     // state, value, detail, and capacity color so no host information is lost.
     readonly property string displayState: String(metric.state || "unknown")
     readonly property string tooltipText: root.displayMetricTooltip(metric)
-    implicitHeight: Style.space(64)
-    radius: Style.cornerRadius
-    color: Util.alpha(root.foreground, 0.045)
-    border.width: canToggleMute ? 1 : 0
-    border.color: Util.alpha(root.stateColor(displayState), 0.55)
+    implicitHeight: Style.space(62)
+    radius: Style.space(8)
+    color: metricHover.containsMouse ? root.cardHover : root.card
+    border.width: 1
+    border.color: canToggleMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
 
     Column {
       anchors.fill: parent
@@ -2291,11 +3532,11 @@ Panel {
 
       Row {
         width: parent.width
-        spacing: Style.space(7)
+        spacing: Style.space(6)
 
         Rectangle {
           anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(9)
+          width: Style.space(8)
           height: width
           radius: width / 2
           color: root.stateColor(metricTile.displayState)
@@ -2303,18 +3544,18 @@ Panel {
 
         Text {
           textFormat: Text.PlainText
-          width: parent.width - metricPercent.implicitWidth - muteAction.implicitWidth - Style.space(25)
+          width: Math.max(Style.space(40), parent.width - metricPercent.implicitWidth - muteAction.implicitWidth - Style.space(24))
           text: root.displayMetricLabel(metricTile.metric)
-          color: root.foreground
+          color: root.ink
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
           font.bold: true
-          elide: Text.ElideRight
+          elide: String(metricTile.metric && metricTile.metric.id || "").indexOf("disk-") === 0 ? Text.ElideMiddle : Text.ElideRight
         }
 
         Text {
-          textFormat: Text.PlainText
           id: metricPercent
+          textFormat: Text.PlainText
           visible: metricTile.metric.value > 0
           text: Math.round(metricTile.metric.value * 100) + "%"
           color: root.stateColor(metricTile.displayState)
@@ -2324,11 +3565,11 @@ Panel {
         }
 
         Text {
-          textFormat: Text.PlainText
           id: muteAction
+          textFormat: Text.PlainText
           visible: metricTile.canToggleMute
           text: metricTile.muted ? "MUTED" : "MUTE"
-          color: metricTile.muted ? root.dim : root.stateColor(metricTile.metric.state)
+          color: metricTile.muted ? root.inkMuted : root.stateColor(metricTile.metric.state)
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           font.bold: true
@@ -2339,7 +3580,7 @@ Panel {
         textFormat: Text.PlainText
         width: parent.width
         text: root.displayMetricDetail(metricTile.metric)
-        color: root.dim
+        color: root.inkDim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
@@ -2350,7 +3591,7 @@ Panel {
         visible: metricTile.metric.value > 0
         height: Style.space(3)
         radius: height / 2
-        color: Util.alpha(root.foreground, 0.08)
+        color: Util.alpha(root.ink, 0.09)
 
         Rectangle {
           anchors.left: parent.left
@@ -2385,7 +3626,7 @@ Panel {
 
     text: label
     textFormat: Text.PlainText
-    color: linkHover.containsMouse ? Commons.Color.accent : root.dim
+    color: linkHover.containsMouse ? Commons.Color.accent : root.inkMuted
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
     font.underline: linkHover.containsMouse
@@ -2411,14 +3652,15 @@ Panel {
     readonly property string warningId: root.containerWarningId(container)
     readonly property bool muted: root.isWarningMuted(root.activeHost, warningId)
     readonly property bool canToggleMute: muted || healthState === "warn" || healthState === "fail"
-    // Keep the real container health visible; muted means alerts/host rollup
-    // are disabled, not that the underlying state changed.
     readonly property string displayState: healthState
-    implicitHeight: Style.space(50)
-    radius: Style.cornerRadius
-    color: Util.alpha(root.foreground, 0.045)
-    border.width: canToggleMute ? 1 : 0
-    border.color: Util.alpha(root.stateColor(displayState), 0.55)
+    readonly property string tipText: root.containerTooltip(container)
+
+    implicitHeight: Style.space(52)
+    radius: Style.space(8)
+    color: containerMouse.containsMouse ? root.cardHover : root.card
+    border.width: 1
+    border.color: canToggleMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
+    opacity: healthState === "idle" ? 0.72 : 1.0
 
     RowLayout {
       anchors.fill: parent
@@ -2426,32 +3668,55 @@ Panel {
       spacing: Style.space(7)
 
       Rectangle {
-        Layout.preferredWidth: Style.space(10)
-        Layout.preferredHeight: Style.space(10)
+        Layout.preferredWidth: Style.space(9)
+        Layout.preferredHeight: Style.space(9)
         radius: width / 2
         color: root.stateColor(containerTile.displayState)
       }
 
       ColumnLayout {
         Layout.fillWidth: true
-        spacing: Style.space(3)
+        spacing: Style.space(2)
 
-        Text {
-          textFormat: Text.PlainText
+        RowLayout {
           Layout.fillWidth: true
-          text: root.displayContainerName(containerTile.container)
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          font.bold: true
-          elide: Text.ElideRight
+          spacing: Style.space(5)
+
+          Text {
+            textFormat: Text.PlainText
+            Layout.fillWidth: true
+            text: root.displayContainerName(containerTile.container)
+            color: root.ink
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+            elide: Text.ElideRight
+          }
+
+          Rectangle {
+            Layout.preferredHeight: Style.space(14)
+            Layout.preferredWidth: rtBadgeTxt.implicitWidth + Style.space(8)
+            radius: Style.space(3)
+            color: Util.alpha(root.ink, 0.08)
+
+            Text {
+              id: rtBadgeTxt
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.runtimeBadgeLabel(containerTile.container)
+              color: root.inkMuted
+              font.family: root.fontFamily
+              font.pixelSize: Math.max(8, Style.font.caption - 1)
+              font.bold: true
+            }
+          }
         }
 
         Text {
           textFormat: Text.PlainText
           Layout.fillWidth: true
           text: root.containerDetail(containerTile.container)
-          color: root.dim
+          color: root.inkDim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
@@ -2460,20 +3725,29 @@ Panel {
 
       Text {
         textFormat: Text.PlainText
-        visible: containerTile.canToggleMute || containerTile.container.memPercent !== null
-        text: containerTile.muted ? "MUTED" : (containerTile.canToggleMute ? "MUTE" : Math.round(containerTile.container.memPercent) + "%")
-        color: root.stateColor(containerTile.displayState)
+        visible: containerTile.canToggleMute || (containerTile.container.memPercent !== null && containerTile.container.memPercent !== undefined)
+        text: containerTile.muted
+          ? "MUTED"
+          : (containerTile.canToggleMute ? "MUTE" : Math.round(containerTile.container.memPercent) + "%")
+        color: containerTile.muted ? root.inkMuted : root.stateColor(containerTile.displayState)
         font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        font.pixelSize: Style.font.caption
         font.bold: true
       }
     }
 
     MouseArea {
+      id: containerMouse
       anchors.fill: parent
-      enabled: containerTile.canToggleMute
-      cursorShape: Qt.PointingHandCursor
+      hoverEnabled: true
+      acceptedButtons: containerTile.canToggleMute ? Qt.LeftButton : Qt.NoButton
+      cursorShape: containerTile.canToggleMute ? Qt.PointingHandCursor : Qt.ArrowCursor
       onClicked: root.toggleWarningMute(root.activeHost, containerTile.warningId)
+
+      PanelToolTip {
+        visible: containerMouse.containsMouse && containerTile.tipText !== ""
+        text: containerTile.tipText
+      }
     }
   }
 
@@ -2485,11 +3759,14 @@ Panel {
     readonly property bool muted: root.isWarningMuted(root.activeHost, warningId)
     readonly property bool canToggleMute: muted || healthState === "warn" || healthState === "fail"
     readonly property string displayState: healthState
-    implicitHeight: Style.space(50)
-    radius: Style.cornerRadius
-    color: Util.alpha(root.foreground, 0.045)
-    border.width: canToggleMute ? 1 : 0
-    border.color: Util.alpha(root.stateColor(displayState), 0.55)
+    readonly property string tipText: root.containerTooltip(vm)
+
+    implicitHeight: Style.space(52)
+    radius: Style.space(8)
+    color: vmMouse.containsMouse ? root.cardHover : root.card
+    border.width: 1
+    border.color: canToggleMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
+    opacity: healthState === "idle" ? 0.72 : 1.0
 
     RowLayout {
       anchors.fill: parent
@@ -2497,25 +3774,25 @@ Panel {
       spacing: Style.space(7)
 
       Rectangle {
-        Layout.preferredWidth: Style.space(10)
-        Layout.preferredHeight: Style.space(10)
+        Layout.preferredWidth: Style.space(9)
+        Layout.preferredHeight: Style.space(9)
         radius: width / 2
         color: root.stateColor(vmTile.displayState)
       }
 
       ColumnLayout {
         Layout.fillWidth: true
-        spacing: Style.space(3)
+        spacing: Style.space(2)
 
         RowLayout {
           Layout.fillWidth: true
-          spacing: Style.space(6)
+          spacing: Style.space(5)
 
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
             text: root.displayContainerName(vmTile.vm)
-            color: root.foreground
+            color: root.ink
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
             font.bold: true
@@ -2523,18 +3800,19 @@ Panel {
           }
 
           Rectangle {
-            Layout.preferredHeight: Style.space(15)
-            Layout.preferredWidth: Style.space(32)
+            Layout.preferredHeight: Style.space(14)
+            Layout.preferredWidth: vmRtTxt.implicitWidth + Style.space(8)
             radius: Style.space(3)
-            color: Util.alpha(root.foreground, 0.08)
+            color: Util.alpha(root.ink, 0.08)
 
             Text {
+              id: vmRtTxt
               anchors.centerIn: parent
               textFormat: Text.PlainText
-              text: "KVM"
-              color: root.dim
+              text: root.runtimeBadgeLabel(vmTile.vm)
+              color: root.inkMuted
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Math.max(8, Style.font.caption - 1)
               font.bold: true
             }
           }
@@ -2544,7 +3822,7 @@ Panel {
           textFormat: Text.PlainText
           Layout.fillWidth: true
           text: root.vmDetail(vmTile.vm)
-          color: root.dim
+          color: root.inkDim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
@@ -2553,21 +3831,29 @@ Panel {
 
       Text {
         textFormat: Text.PlainText
-        visible: vmTile.canToggleMute || vmTile.vm.memPercent !== null
-        text: vmTile.muted ? "MUTED" : (vmTile.canToggleMute ? "MUTE" : Math.round(vmTile.vm.memPercent) + "%")
-        color: root.stateColor(vmTile.displayState)
+        visible: vmTile.canToggleMute || (vmTile.vm.memPercent !== null && vmTile.vm.memPercent !== undefined)
+        text: vmTile.muted
+          ? "MUTED"
+          : (vmTile.canToggleMute ? "MUTE" : Math.round(vmTile.vm.memPercent) + "%")
+        color: vmTile.muted ? root.inkMuted : root.stateColor(vmTile.displayState)
         font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        font.pixelSize: Style.font.caption
         font.bold: true
       }
     }
 
     MouseArea {
+      id: vmMouse
       anchors.fill: parent
-      enabled: vmTile.canToggleMute
-      cursorShape: Qt.PointingHandCursor
+      hoverEnabled: true
+      acceptedButtons: vmTile.canToggleMute ? Qt.LeftButton : Qt.NoButton
+      cursorShape: vmTile.canToggleMute ? Qt.PointingHandCursor : Qt.ArrowCursor
       onClicked: root.toggleWarningMute(root.activeHost, vmTile.warningId)
+
+      PanelToolTip {
+        visible: vmMouse.containsMouse && vmTile.tipText !== ""
+        text: vmTile.tipText
+      }
     }
   }
-
 }

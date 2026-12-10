@@ -10,6 +10,7 @@ const MAX_SSH_STDOUT_BYTES = 1_048_576; // 1 MiB
 const MAX_SSH_STDERR_BYTES = 16_384;
 const MAX_CONTAINERS = 256;
 const MAX_DISKS = 64;
+const MAX_FAILED_UNITS = 16;
 
 /**
  * Collect a stream under a byte budget. The cap sits at the producer,
@@ -42,26 +43,55 @@ export async function readBounded(
 }
 
 /**
- * One read-only remote script per refresh. Docker and Podman are probed
- * independently so a host running both engines reports both sets. If the
- * docker CLI is actually talking to Podman, the docker pass is dropped to
- * avoid listing the same containers twice. KVM/libvirt domains come from
- * `virsh` on qemu:///system and qemu:///session. `inspect` / `dominfo` stay
- * narrow so environment variables and domain XML never leave the host.
+ * One read-only remote script per refresh.
+ *
+ * Collects kernel telemetry (/proc/loadavg, /proc/uptime, /proc/stat,
+ * /proc/meminfo, /proc/net/dev, hwmon/thermal, failed systemd units),
+ * storage pools (df with hang protection), Docker and Podman independently,
+ * KVM/libvirt domains across both system and session URIs, and Proxmox VE
+ * QEMU/LXC guests (qm/pct) when present. Unprivileged access is attempted
+ * before `sudo -n` so hosts without passwordless sudo do not fill auth logs.
+ * `inspect` / `domstats` stay narrow so environment variables and domain XML
+ * never leave the host.
  */
 export const REMOTE_SCRIPT = `
-set -o pipefail
+set -o pipefail 2>/dev/null || true
 echo "@@HOST@@"
 hostname
-nproc
+nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1
 cat /proc/loadavg
 cat /proc/uptime
+echo "@@STAT@@"
+head -n 1 /proc/stat 2>/dev/null || true
+echo "@@SYS@@"
+printf 'KERNEL=%s\n' "$(uname -r 2>/dev/null || true)"
+printf 'OS=%s\n' "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | head -n 1 | tr -d '\"')"
+TEMP_RAW=""
+for hw in /sys/class/hwmon/hwmon*; do
+  [ -r "$hw/name" ] && [ -r "$hw/temp1_input" ] || continue
+  case "$(cat "$hw/name" 2>/dev/null)" in
+    k10temp|coretemp|zenpower|cpu_thermal|x86_pkg_temp|soc_thermal|acpitz)
+      TEMP_RAW=$(cat "$hw/temp1_input" 2>/dev/null || true)
+      [ -n "$TEMP_RAW" ] && break
+      ;;
+  esac
+done
+if [ -z "$TEMP_RAW" ] && [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+  TEMP_RAW=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true)
+fi
+printf 'TEMP=%s\n' "$TEMP_RAW"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF>0 {print "FAILED=" $1}' | head -n 16 || true
+fi
+echo "@@MEMINFO@@"
+cat /proc/meminfo 2>/dev/null || true
 echo "@@MEM@@"
-free -b | sed -n "2p;3p"
+free -b 2>/dev/null | sed -n "2p;3p" || true
 echo "@@DISK@@"
-df -B1 --output=source,fstype,target,size,used,avail -x tmpfs -x devtmpfs -x overlay -x squashfs -x iso9660 2>/dev/null | tail -n +2
+DF_ARGS="-B1 --output=source,fstype,target,size,used,avail -x tmpfs -x devtmpfs -x overlay -x squashfs -x iso9660 -x efivarfs -x devpts -x fuse.lxcfs -x autofs"
+(timeout 4 df $DF_ARGS 2>/dev/null || df -l $DF_ARGS 2>/dev/null) | tail -n +2 || true
 echo "@@NET@@"
-tail -n +3 /proc/net/dev
+tail -n +3 /proc/net/dev 2>/dev/null || true
 dump_engine() {
   bin="$1"
   prefix="$2"
@@ -75,12 +105,18 @@ dump_engine() {
     $bin inspect --format '{"Name":{{json .Name}},"Restarts":{{.RestartCount}},"StartedAt":{{json .State.StartedAt}},"Status":{{json .State.Status}},"OOM":{{.State.OOMKilled}},"Health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}}}' $ids 2>/dev/null || true
   fi
 }
-if sudo -n docker version >/dev/null 2>&1; then DOCKER="sudo -n docker"
-elif docker version >/dev/null 2>&1; then DOCKER="docker"
-else DOCKER=""; fi
-if sudo -n podman version >/dev/null 2>&1; then PODMAN="sudo -n podman"
-elif podman version >/dev/null 2>&1; then PODMAN="podman"
-else PODMAN=""; fi
+DOCKER=""
+if command -v docker >/dev/null 2>&1; then
+  if docker version >/dev/null 2>&1; then DOCKER="docker"
+  elif sudo -n docker version >/dev/null 2>&1; then DOCKER="sudo -n docker"; fi
+fi
+PODMAN=""
+if command -v podman >/dev/null 2>&1; then
+  if [ "$(id -u)" -eq 0 ]; then PODMAN="podman"
+  elif [ -n "$(podman ps -aq 2>/dev/null)" ]; then PODMAN="podman"
+  elif sudo -n podman version >/dev/null 2>&1; then PODMAN="sudo -n podman"
+  elif podman version >/dev/null 2>&1; then PODMAN="podman"; fi
+fi
 if [ -n "$DOCKER" ] && $DOCKER info 2>/dev/null | grep -qi podman; then
   [ -n "$PODMAN" ] || PODMAN="$DOCKER"
   DOCKER=""
@@ -89,9 +125,10 @@ dump_engine "$DOCKER" DOCKER
 dump_engine "$PODMAN" PODMAN
 dump_kvm_uri() {
   uri="$1"
+  command -v virsh >/dev/null 2>&1 || return 1
   bin=""
-  if sudo -n virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="sudo -n virsh"
-  elif virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="virsh"
+  if virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="virsh"
+  elif sudo -n virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="sudo -n virsh"
   fi
   [ -n "$bin" ] || return 1
   stats=$($bin -c "$uri" domstats --state --balloon --vcpu 2>/dev/null)
@@ -101,7 +138,16 @@ dump_kvm_uri() {
   return 0
 }
 echo "@@KVM@@"
-dump_kvm_uri qemu:///system || dump_kvm_uri qemu:///session || true
+dump_kvm_uri qemu:///system || true
+dump_kvm_uri qemu:///session || true
+echo "@@PVE_QM@@"
+if command -v qm >/dev/null 2>&1; then
+  qm list 2>/dev/null || sudo -n qm list 2>/dev/null || true
+fi
+echo "@@PVE_PCT@@"
+if command -v pct >/dev/null 2>&1; then
+  pct list 2>/dev/null || sudo -n pct list 2>/dev/null || true
+fi
 echo "@@END@@"
 `;
 
@@ -189,7 +235,7 @@ function parseJsonLines<T>(lines: string[]): T[] {
   return rows;
 }
 
-/** "142.3MiB / 4GiB" → bytes pair. */
+/** "142.3MiB / 4GiB" -> bytes. */
 export function parseSize(value: string): number | null {
   const match = value.trim().match(/^([\d.]+)\s*([KMGTP]?i?B)$/i);
   if (!match) return null;
@@ -203,6 +249,8 @@ export function parseSize(value: string): number | null {
     gib: 1024 ** 3,
     tb: 1e12,
     tib: 1024 ** 4,
+    pb: 1e15,
+    pib: 1024 ** 5,
   };
   const factor = units[match[2].toLowerCase()];
   return factor === undefined ? null : Math.round(Number(match[1]) * factor);
@@ -216,6 +264,18 @@ interface DiskRow {
   usedBytes: number;
   availBytes: number;
 }
+
+const IGNORED_FSTYPES = new Set([
+  "efivarfs",
+  "fuse.lxcfs",
+  "autofs",
+  "devpts",
+  "squashfs",
+  "iso9660",
+  "tmpfs",
+  "devtmpfs",
+  "overlay",
+]);
 
 /**
  * df rows are `source fstype target size used avail`. Parse from both ends:
@@ -234,16 +294,27 @@ export function parseDiskRows(lines: string[]): DiskRow[] {
     if (!Number.isFinite(totalBytes) || !Number.isFinite(usedBytes) || !Number.isFinite(availBytes))
       continue;
 
+    const source = parts[0];
+    const fstype = parts[1];
     const mount = parts.slice(2, parts.length - 3).join(" ");
     if (!mount.startsWith("/")) continue;
 
     // Drop pseudo filesystems (e.g. Tencent Lighthouse COS mounts report
-    // hundreds of TB, and efivarfs looks full despite not being storage users
-    // can act on); anything above 50 TiB is not a local disk here.
+    // hundreds of TB, efivarfs and Proxmox /etc/pve fuse config mounts are not
+    // user storage); anything above 50 TiB is not a local disk here.
     if (totalBytes <= 0 || totalBytes >= 50 * 1024 ** 4) continue;
-    if (mount.startsWith("/sys/") || mount.startsWith("/proc/") || mount.startsWith("/dev/")) continue;
+    if (IGNORED_FSTYPES.has(fstype.toLowerCase())) continue;
+    if (source === "/dev/fuse" && fstype.toLowerCase() === "fuse") continue;
+    if (
+      mount.startsWith("/sys/") ||
+      mount.startsWith("/proc/") ||
+      mount.startsWith("/dev/") ||
+      mount.startsWith("/run/") ||
+      mount === "/etc/pve"
+    )
+      continue;
 
-    rows.push({ source: parts[0], fstype: parts[1], mount, totalBytes, usedBytes, availBytes });
+    rows.push({ source, fstype, mount, totalBytes, usedBytes, availBytes });
   }
   return rows;
 }
@@ -261,20 +332,29 @@ function compareMountPriority(a: DiskRow, b: DiskRow): number {
   return a.mount.localeCompare(b.mount);
 }
 
+function diskGroupKey(row: DiskRow): string {
+  if (row.source === "" || row.source === "-") return `mount:${row.mount}`;
+  // ZFS datasets on one pool (e.g. vault, vault/pbs, vault/weights) share one
+  // allocation pool just like btrfs subvolumes. Group them by root pool name.
+  if (row.fstype.toLowerCase() === "zfs") {
+    const pool = row.source.split("/")[0];
+    if (pool) return `zfs:${pool}`;
+  }
+  return row.source;
+}
+
 /**
- * btrfs subvolumes, bind mounts, and anything else mounted more than once all
- * share a single allocation pool, and df reports the same capacity for each of
- * them. Listing them separately means one filesystem crossing a threshold
- * raises the identical warning several times over — noise that also skews the
- * host colour and notification text. Group by filesystem source so a shared
- * pool counts once, and name the other mounts on the survivor.
+ * btrfs subvolumes, ZFS datasets on a shared zpool, bind mounts, and anything
+ * else sharing a single allocation pool all report overlapping capacity.
+ * Listing them separately means one filesystem crossing a threshold raises the
+ * identical warning several times over — noise that also skews the host colour
+ * and notification text. Group by filesystem pool/source so a shared pool
+ * counts once, and name the other mounts on the survivor.
  */
 export function groupDisksBySource(rows: DiskRow[]): DiskMetrics[] {
   const groups = new Map<string, DiskRow[]>();
   for (const row of rows) {
-    // df prints "-" for a source it cannot name; fall back to the mount so
-    // those stay distinct rather than collapsing into one bogus group.
-    const key = row.source !== "" && row.source !== "-" ? row.source : `mount:${row.mount}`;
+    const key = diskGroupKey(row);
     const existing = groups.get(key);
     if (existing) existing.push(row);
     else groups.set(key, [row]);
@@ -283,9 +363,15 @@ export function groupDisksBySource(rows: DiskRow[]): DiskMetrics[] {
   const disks: DiskMetrics[] = [];
   for (const group of groups.values()) {
     const primary = [...group].sort(compareMountPriority)[0];
-    // Subvolume quotas can make members disagree; report the fullest so
+    // Subvolume quotas and ZFS datasets can make members disagree; report the
+    // member with the highest fullness ratio (breaking ties by usedBytes) so
     // grouping can never hide the member closest to full.
-    const fullest = group.reduce((worst, row) => (row.usedBytes > worst.usedBytes ? row : worst));
+    const fullest = group.reduce((worst, row) => {
+      const worstFrac = worst.totalBytes > 0 ? worst.usedBytes / worst.totalBytes : 0;
+      const rowFrac = row.totalBytes > 0 ? row.usedBytes / row.totalBytes : 0;
+      if (rowFrac !== worstFrac) return rowFrac > worstFrac ? row : worst;
+      return row.usedBytes > worst.usedBytes ? row : worst;
+    });
     const sharedMounts = group
       .map((row) => row.mount)
       .filter((mount) => mount !== primary.mount)
@@ -305,56 +391,190 @@ export function groupDisksBySource(rows: DiskRow[]): DiskMetrics[] {
   return disks.sort((a, b) => a.mount.localeCompare(b.mount));
 }
 
+function parseMeminfo(lines: string[]): {
+  memTotalBytes: number;
+  memUsedBytes: number;
+  memAvailableBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+} | null {
+  if (lines.length === 0) return null;
+  const kib = new Map<string, number>();
+  for (const line of lines) {
+    const match = line.match(/^([A-Za-z0-9_()]+):\s+(\d+)/);
+    if (match) kib.set(match[1], Number(match[2]));
+  }
+  const totalKib = kib.get("MemTotal");
+  if (totalKib === undefined || totalKib <= 0) return null;
+  const availKib =
+    kib.get("MemAvailable") ??
+    (kib.get("MemFree") ?? 0) +
+      (kib.get("Buffers") ?? 0) +
+      (kib.get("Cached") ?? 0) +
+      (kib.get("SReclaimable") ?? 0);
+  const swapTotalKib = kib.get("SwapTotal") ?? 0;
+  const swapFreeKib = kib.get("SwapFree") ?? swapTotalKib;
+
+  const memTotalBytes = totalKib * 1024;
+  const memAvailableBytes = Math.min(memTotalBytes, Math.max(0, availKib * 1024));
+  const memUsedBytes = Math.max(0, memTotalBytes - memAvailableBytes);
+  const swapTotalBytes = swapTotalKib * 1024;
+  const swapUsedBytes = Math.max(0, (swapTotalKib - swapFreeKib) * 1024);
+  return { memTotalBytes, memUsedBytes, memAvailableBytes, swapTotalBytes, swapUsedBytes };
+}
+
+function parseCpuStat(lines: string[]): { total: number; idle: number } | null {
+  const first = (lines[0] || "").trim();
+  if (!first.startsWith("cpu ")) return null;
+  const nums = first
+    .slice(4)
+    .trim()
+    .split(/\s+/)
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n >= 0);
+  if (nums.length < 4) return null;
+  const total = nums.reduce((acc, n) => acc + n, 0);
+  const idle = (nums[3] ?? 0) + (nums[4] ?? 0);
+  return total > 0 ? { total, idle } : null;
+}
+
+function parseSysSection(lines: string[]): {
+  osName?: string;
+  kernel?: string;
+  cpuTempC?: number | null;
+  failedUnits?: string[];
+} {
+  let osName: string | undefined;
+  let kernel: string | undefined;
+  let cpuTempC: number | null | undefined;
+  const failedUnits: string[] = [];
+  const seenUnits = new Set<string>();
+
+  for (const line of lines) {
+    if (line.startsWith("OS=")) {
+      const v = line.slice(3).trim();
+      if (v) osName = v;
+    } else if (line.startsWith("KERNEL=")) {
+      const v = line.slice(7).trim();
+      if (v) kernel = v;
+    } else if (line.startsWith("TEMP=")) {
+      const raw = line.slice(5).trim();
+      if (raw !== "") {
+        const milli = Number(raw);
+        if (Number.isFinite(milli)) {
+          const c = milli > 1000 ? milli / 1000 : milli;
+          if (c > -20 && c < 150) cpuTempC = Math.round(c * 10) / 10;
+        }
+      }
+    } else if (line.startsWith("FAILED=")) {
+      const unit = line.slice(7).trim();
+      if (unit && !seenUnits.has(unit) && failedUnits.length < MAX_FAILED_UNITS) {
+        seenUnits.add(unit);
+        failedUnits.push(unit);
+      }
+    }
+  }
+
+  const out: {
+    osName?: string;
+    kernel?: string;
+    cpuTempC?: number | null;
+    failedUnits?: string[];
+  } = {};
+  if (osName !== undefined) out.osName = osName;
+  if (kernel !== undefined) out.kernel = kernel;
+  if (cpuTempC !== undefined) out.cpuTempC = cpuTempC;
+  if (failedUnits.length > 0) out.failedUnits = failedUnits;
+  return out;
+}
+
+function isVirtualNetIface(iface: string): boolean {
+  return (
+    iface === "lo" ||
+    iface === "docker0" ||
+    iface === "podman0" ||
+    iface.startsWith("br-") ||
+    iface.startsWith("veth") ||
+    iface.startsWith("virbr") ||
+    iface.startsWith("vnet") ||
+    iface.startsWith("tap") ||
+    iface.startsWith("fwbr") ||
+    iface.startsWith("fwpr") ||
+    iface.startsWith("fwln") ||
+    iface.startsWith("cni") ||
+    iface.startsWith("flannel") ||
+    iface.startsWith("cali")
+  );
+}
+
 export function parseHost(sections: Map<string, string[]>): HostMetrics | null {
   const hostLines = sections.get("HOST") || [];
   if (hostLines.length < 4) return null;
   const [hostname, cpuRaw, loadRaw, uptimeRaw] = hostLines;
   const load = loadRaw.trim().split(/\s+/);
 
+  const meminfo = parseMeminfo(sections.get("MEMINFO") || []);
   const memLines = sections.get("MEM") || [];
   const memRow = (memLines[0] || "").trim().split(/\s+/);
   const swapRow = (memLines[1] || "").trim().split(/\s+/);
 
+  const memTotalBytes = meminfo ? meminfo.memTotalBytes : Number(memRow[1]) || 0;
+  const memUsedBytes = meminfo ? meminfo.memUsedBytes : Number(memRow[2]) || 0;
+  const memAvailableBytes = meminfo ? meminfo.memAvailableBytes : Number(memRow[6]) || 0;
+  const swapTotalBytes = meminfo ? meminfo.swapTotalBytes : Number(swapRow[1]) || 0;
+  const swapUsedBytes = meminfo ? meminfo.swapUsedBytes : Number(swapRow[2]) || 0;
+
   // Cap after grouping: the cap exists to bound how much a compromised host
   // can make the panel hold, and grouping is what decides how many disks
   // there actually are.
-  const disks = groupDisksBySource(parseDiskRows(sections.get("DISK") || []))
-    .slice(0, MAX_DISKS);
+  const disks = groupDisksBySource(parseDiskRows(sections.get("DISK") || [])).slice(0, MAX_DISKS);
 
   let netRx = 0;
   let netTx = 0;
   for (const line of sections.get("NET") || []) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 10) continue;
-    const iface = parts[0].replace(/:$/, "");
-    if (
-      iface === "lo" ||
-      iface.startsWith("br-") ||
-      iface.startsWith("veth") ||
-      iface === "docker0" ||
-      iface === "podman0"
-    )
-      continue;
-    netRx += Number(parts[1]) || 0;
-    netTx += Number(parts[9]) || 0;
+    // Split on the first colon so large counters touching the colon
+    // (e.g. "eth0:1857945600000 ...") never shift every column right by one.
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const iface = line.slice(0, colon).trim();
+    if (!iface || isVirtualNetIface(iface)) continue;
+    const counters = line
+      .slice(colon + 1)
+      .trim()
+      .split(/\s+/);
+    if (counters.length < 9) continue;
+    netRx += Number(counters[0]) || 0;
+    netTx += Number(counters[8]) || 0;
   }
 
-  return {
+  const stat = parseCpuStat(sections.get("STAT") || []);
+  const sys = parseSysSection(sections.get("SYS") || []);
+
+  const result: HostMetrics = {
     hostname: hostname.trim(),
     cpuCount: Number(cpuRaw.trim()) || 1,
     load1: Number(load[0]) || 0,
     load5: Number(load[1]) || 0,
     load15: Number(load[2]) || 0,
     uptimeSeconds: Math.round(Number(uptimeRaw.trim().split(/\s+/)[0]) || 0),
-    memTotalBytes: Number(memRow[1]) || 0,
-    memUsedBytes: Number(memRow[2]) || 0,
-    memAvailableBytes: Number(memRow[6]) || 0,
-    swapTotalBytes: Number(swapRow[1]) || 0,
-    swapUsedBytes: Number(swapRow[2]) || 0,
+    memTotalBytes,
+    memUsedBytes,
+    memAvailableBytes,
+    swapTotalBytes,
+    swapUsedBytes,
     disks,
     netRxBytes: netRx,
     netTxBytes: netTx,
   };
+  if (stat) {
+    result.cpuTicksTotal = stat.total;
+    result.cpuTicksIdle = stat.idle;
+  }
+  if (sys.osName) result.osName = sys.osName;
+  if (sys.kernel) result.kernel = sys.kernel;
+  if (sys.cpuTempC !== undefined) result.cpuTempC = sys.cpuTempC;
+  if (sys.failedUnits) result.failedUnits = sys.failedUnits;
+  return result;
 }
 
 interface PsRow {
@@ -557,6 +777,7 @@ function parseKvm(sections: Map<string, string[]>): ContainerMetrics[] {
       netIo: "",
       blockIo: "",
       pids: null,
+      vcpus: currentDomain.cpus ?? null,
     });
   };
 
@@ -574,6 +795,7 @@ function parseKvm(sections: Map<string, string[]>): ContainerMetrics[] {
         seen.add(key);
         const usedKib = Number(row.UsedMemKib);
         const maxKib = Number(row.MaxMemKib);
+        const cpus = Number(row.Cpus);
         const usage = Number.isFinite(usedKib) ? Math.round(usedKib * 1024) : null;
         const limit = Number.isFinite(maxKib) ? Math.round(maxKib * 1024) : null;
         const uri = String(row.Uri || "");
@@ -599,6 +821,7 @@ function parseKvm(sections: Map<string, string[]>): ContainerMetrics[] {
           netIo: "",
           blockIo: "",
           pids: null,
+          vcpus: Number.isFinite(cpus) && cpus > 0 ? cpus : null,
         });
       } catch {}
       continue;
@@ -641,16 +864,100 @@ function parseKvm(sections: Map<string, string[]>): ContainerMetrics[] {
   return rows;
 }
 
+function normalizeProxmoxState(raw: string): string {
+  const s = raw.toLowerCase().trim();
+  if (s === "running") return "running";
+  if (s === "paused" || s === "suspended") return "paused";
+  if (s === "stopped") return "exited";
+  return s || "unknown";
+}
+
+function parseProxmoxQm(sections: Map<string, string[]>): ContainerMetrics[] {
+  const lines = sections.get("PVE_QM") || [];
+  const rows: ContainerMetrics[] = [];
+  for (const rawLine of lines) {
+    const parts = rawLine.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    if (!/^\d+$/.test(parts[0])) continue;
+    const vmid = parts[0];
+    const name = parts[1];
+    const rawStatus = parts[2];
+    const memMiB = Number(parts[3]);
+    const pid = parts.length >= 6 ? Number(parts[5]) : 0;
+    const state = normalizeProxmoxState(rawStatus);
+    const limit = Number.isFinite(memMiB) && memMiB > 0 ? Math.round(memMiB * 1024 * 1024) : null;
+    rows.push({
+      name,
+      runtime: "pve",
+      image: `pve vmid ${vmid}`,
+      status: rawStatus,
+      state,
+      health: "none",
+      restarts: 0,
+      startedAt: "",
+      oomKilled: false,
+      cpuPercent: null,
+      memUsageBytes: null,
+      memLimitBytes: limit,
+      memPercent: null,
+      netIo: "",
+      blockIo: "",
+      pids: Number.isFinite(pid) && pid > 0 ? pid : null,
+      vcpus: null,
+    });
+  }
+  return rows;
+}
+
+function parseProxmoxPct(sections: Map<string, string[]>): ContainerMetrics[] {
+  const lines = sections.get("PVE_PCT") || [];
+  const rows: ContainerMetrics[] = [];
+  for (const rawLine of lines) {
+    const parts = rawLine.trim().split(/\s+/);
+    if (parts.length < 3) continue;
+    if (!/^\d+$/.test(parts[0])) continue;
+    const vmid = parts[0];
+    const rawStatus = parts[1];
+    // Lock column is empty for unlocked LXCs (3 tokens) or populated (4 tokens).
+    const lock = parts.length >= 4 ? parts[2] : "";
+    const name = parts[parts.length - 1];
+    const state = normalizeProxmoxState(rawStatus);
+    rows.push({
+      name,
+      runtime: "lxc",
+      image: `lxc vmid ${vmid}`,
+      status: lock ? `${rawStatus} (${lock})` : rawStatus,
+      state,
+      health: "none",
+      restarts: 0,
+      startedAt: "",
+      oomKilled: false,
+      cpuPercent: null,
+      memUsageBytes: null,
+      memLimitBytes: null,
+      memPercent: null,
+      netIo: "",
+      blockIo: "",
+      pids: null,
+    });
+  }
+  return rows;
+}
+
 export function parseContainers(sections: Map<string, string[]>): ContainerMetrics[] {
   return [
     ...parseEngine(sections, "DOCKER", "docker"),
     ...parseEngine(sections, "PODMAN", "podman"),
+    ...parseProxmoxPct(sections),
     ...parseKvm(sections),
+    ...parseProxmoxQm(sections),
   ].slice(0, MAX_CONTAINERS);
 }
 
 export async function collectSnapshot(sshHost: string): Promise<ServerSnapshot> {
+  const startedAt = performance.now();
   const { stdout, error } = await runSsh(sshHost);
+  const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
   if (error) {
     return {
       schemaVersion: 1,
@@ -659,6 +966,7 @@ export async function collectSnapshot(sshHost: string): Promise<ServerSnapshot> 
       host: null,
       containers: [],
       error,
+      rttMs,
     };
   }
   const sections = splitSections(stdout);
@@ -669,5 +977,6 @@ export async function collectSnapshot(sshHost: string): Promise<ServerSnapshot> 
     host: parseHost(sections),
     containers: parseContainers(sections),
     error: "",
+    rttMs,
   };
 }

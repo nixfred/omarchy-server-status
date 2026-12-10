@@ -890,3 +890,285 @@ describe("missing executables", () => {
       .toBe("Could not start ssh: permission denied");
   });
 });
+
+describe("v1.0 backend upgrades and bug fixes", () => {
+  test("parses /proc/net/dev rows where huge byte counters touch the colon", () => {
+    const raw = `@@HOST@@
+big-traffic
+4
+0.10 0.10 0.10 1/100 1
+1000 0
+@@MEM@@
+Mem: 1000 500 500 0 0 500
+Swap: 0 0 0
+@@DISK@@
+/dev/sda1 ext4 / 10000 1000 9000
+@@NET@@
+  eth0:1857945600000 200000 0 0 0 0 0 0 987654321012 150000 0 0 0 0 0 0
+  virbr0:999999 10 0 0 0 0 0 0 888888 10 0 0 0 0 0 0
+  tap105i0:777777 10 0 0 0 0 0 0 666666 10 0 0 0 0 0 0
+  fwbr105i0:555555 10 0 0 0 0 0 0 444444 10 0 0 0 0 0 0
+@@END@@
+`;
+    const host = parseHost(splitSections(raw));
+    expect(host?.netRxBytes).toBe(1857945600000);
+    expect(host?.netTxBytes).toBe(987654321012);
+  });
+
+  test("groups ZFS datasets on the same pool and reports the fullest dataset", () => {
+    const disks = groupDisksBySource(parseDiskRows([
+      "vault zfs /vault 4146790924288 131072 4146790793216",
+      "vault/archive zfs /vault/archive 4312147222528 165356429312 4146790793216",
+      "vault/pbs zfs /vault/pbs 6673305632768 2526514839552 4146790793216",
+      "vault/weights zfs /vault/weights 4765266198528 618475405312 4146790793216",
+      "/dev/fuse fuse /etc/pve 134217728 32768 134184960",
+      "/dev/nvme0n1p2 ext4 / 52613349376 10000000000 42613349376",
+    ]));
+    expect(disks.map((d) => d.mount)).toEqual(["/", "/vault"]);
+    const zpool = disks.find((d) => d.mount === "/vault");
+    expect(zpool?.fstype).toBe("zfs");
+    expect(zpool?.sharedMounts).toEqual(["/vault/archive", "/vault/pbs", "/vault/weights"]);
+    // vault/pbs has the highest utilization fraction (~38%)
+    expect(zpool?.usedBytes).toBe(2526514839552);
+  });
+
+  test("prefers /proc/meminfo when present for BusyBox and locale resilience", () => {
+    const raw = `@@HOST@@
+alpine-box
+2
+0.05 0.05 0.05 1/50 1
+500 0
+@@MEMINFO@@
+MemTotal:        8000000 kB
+MemFree:         1000000 kB
+MemAvailable:    5000000 kB
+SwapTotal:       2000000 kB
+SwapFree:        1500000 kB
+@@MEM@@
+@@DISK@@
+/dev/vda1 ext4 / 10000 2000 8000
+@@NET@@
+@@END@@
+`;
+    const host = parseHost(splitSections(raw));
+    expect(host?.memTotalBytes).toBe(8000000 * 1024);
+    expect(host?.memAvailableBytes).toBe(5000000 * 1024);
+    expect(host?.memUsedBytes).toBe(3000000 * 1024);
+    expect(host?.swapTotalBytes).toBe(2000000 * 1024);
+    expect(host?.swapUsedBytes).toBe(500000 * 1024);
+  });
+
+  test("parses /proc/stat CPU ticks and @@SYS@@ OS, kernel, temp, and failed systemd units", () => {
+    const raw = `@@HOST@@
+prod-01
+8
+0.50 0.40 0.30 1/200 1
+86400 0
+@@STAT@@
+cpu  1000 100 500 8000 400 0 0 0 0 0
+@@SYS@@
+KERNEL=6.12.14-amd64
+OS=Debian GNU/Linux 13 (trixie)
+TEMP=63250
+FAILED=backup.service
+FAILED=certbot.timer
+FAILED=backup.service
+@@MEM@@
+Mem: 1000 200 800 0 0 800
+Swap: 0 0 0
+@@DISK@@
+/dev/sda1 ext4 / 10000 2000 8000
+@@NET@@
+@@END@@
+`;
+    const host = parseHost(splitSections(raw));
+    expect(host?.cpuTicksTotal).toBe(10000);
+    expect(host?.cpuTicksIdle).toBe(8400);
+    expect(host?.kernel).toBe("6.12.14-amd64");
+    expect(host?.osName).toBe("Debian GNU/Linux 13 (trixie)");
+    expect(host?.cpuTempC).toBe(63.3);
+    expect(host?.failedUnits).toEqual(["backup.service", "certbot.timer"]);
+  });
+
+  test("parses Proxmox VE qm VMs and pct LXCs (locked and unlocked) plus KVM vCPUs", () => {
+    const raw = `@@HOST@@
+pve-node
+32
+1.0 1.0 1.0 1/100 1
+1000 0
+@@MEM@@
+Mem: 1000 200 800 0 0 800
+Swap: 0 0 0
+@@DISK@@
+/dev/sda1 ext4 / 10000 1000 9000
+@@NET@@
+@@KVM@@
+URI: qemu:///system
+Domain: 'win11'
+  state.state=1
+  balloon.current=4194304
+  balloon.maximum=8388608
+  vcpu.current=6
+@@PVE_QM@@
+      VMID NAME                 STATUS     MEM(MiB)   BOOTDISK(GiB) PID
+       105 app-vm               running    16384            200.00 756768
+       900 template-vm          stopped    4096              64.00 0
+@@PVE_PCT@@
+VMID       Status     Lock         Name
+103        running                 pihole
+310        running    backup       nixnet
+350        stopped                 lab-ct
+@@END@@
+`;
+    const list = parseContainers(splitSections(raw));
+    const kvm = list.find((c) => c.name === "win11");
+    expect(kvm?.vcpus).toBe(6);
+
+    const pveRunning = list.find((c) => c.name === "app-vm");
+    expect(pveRunning?.runtime).toBe("pve");
+    expect(pveRunning?.state).toBe("running");
+    expect(pveRunning?.memLimitBytes).toBe(16384 * 1024 * 1024);
+    expect(pveRunning?.image).toBe("pve vmid 105");
+
+    const pveStopped = list.find((c) => c.name === "template-vm");
+    expect(pveStopped?.runtime).toBe("pve");
+    expect(pveStopped?.state).toBe("exited");
+
+    const lxcUnlocked = list.find((c) => c.name === "pihole");
+    expect(lxcUnlocked?.runtime).toBe("lxc");
+    expect(lxcUnlocked?.state).toBe("running");
+    expect(lxcUnlocked?.status).toBe("running");
+
+    const lxcLocked = list.find((c) => c.name === "nixnet");
+    expect(lxcLocked?.runtime).toBe("lxc");
+    expect(lxcLocked?.status).toBe("running (backup)");
+
+    const lxcStopped = list.find((c) => c.name === "lab-ct");
+    expect(lxcStopped?.runtime).toBe("lxc");
+    expect(lxcStopped?.state).toBe("exited");
+  });
+
+  test("parseSize supports PB and PiB units", () => {
+    expect(parseSize("2PB")).toBe(2e15);
+    expect(parseSize("1PiB")).toBe(1024 ** 5);
+  });
+
+  test("REMOTE_SCRIPT guards pipefail, protects df from NFS hangs, avoids sudo spam, and queries both KVM URIs", () => {
+    expect(REMOTE_SCRIPT).toContain("set -o pipefail 2>/dev/null || true");
+    expect(REMOTE_SCRIPT).toContain("timeout 4 df");
+    expect(REMOTE_SCRIPT).toContain("if docker version >/dev/null 2>&1; then DOCKER=\"docker\"");
+    expect(REMOTE_SCRIPT).toContain("dump_kvm_uri qemu:///system || true");
+    expect(REMOTE_SCRIPT).toContain("dump_kvm_uri qemu:///session || true");
+    expect(REMOTE_SCRIPT).toContain("@@PVE_QM@@");
+    expect(REMOTE_SCRIPT).toContain("@@PVE_PCT@@");
+  });
+
+  test("parseTailnetStatus extracts direct/relay connection type, exit node, key expiry, and daemon version", () => {
+    const snap = parseTailnetStatus(JSON.stringify({
+      BackendState: "Running",
+      Version: "1.106.4-test",
+      Self: {
+        ID: "s1", HostName: "workstation", DNSName: "workstation.example.ts.net.", OS: "linux",
+        Online: true, TailscaleIPs: ["100.64.0.1"],
+      },
+      Peer: {
+        directPeer: {
+          ID: "p1", HostName: "core", DNSName: "core.example.ts.net.", OS: "linux",
+          Online: true, CurAddr: "198.51.100.2:41641", Relay: "atl", ExitNode: true,
+          TailscaleIPs: ["100.64.0.2"], RxBytes: 1200, TxBytes: 3400,
+        },
+        relayedPeer: {
+          ID: "p2", HostName: "edge", DNSName: "edge.example.ts.net.", OS: "linux",
+          Online: true, CurAddr: "", Relay: "nyc", Expired: true,
+          KeyExpiry: "2026-01-01T00:00:00Z", TailscaleIPs: ["100.64.0.3"],
+        },
+      },
+    }));
+    expect(snap.version).toBe("1.106.4-test");
+    expect(snap.devices.find((d) => d.id === "s1")?.connectionType).toBe("self");
+    const core = snap.devices.find((d) => d.id === "p1");
+    expect(core?.connectionType).toBe("direct");
+    expect(core?.exitNode).toBe(true);
+    expect(core?.rxBytes).toBe(1200);
+    const edge = snap.devices.find((d) => d.id === "p2");
+    expect(edge?.connectionType).toBe("relay");
+    expect(edge?.relay).toBe("nyc");
+    expect(edge?.keyExpired).toBe(true);
+  });
+});
+
+describe("QML fleet-wide craft, security, and Qt 6.12 invariants", () => {
+  const rootDir = new URL("..", import.meta.url);
+  const uiDir = new URL("../ui", import.meta.url);
+  const qmlFiles = [
+    { name: "Panel.qml", content: readFileSync(new URL("Panel.qml", rootDir), "utf8") },
+    ...readdirSync(uiDir)
+      .filter((f) => f.endsWith(".qml"))
+      .map((f) => ({ name: `ui/${f}`, content: readFileSync(new URL(`../ui/${f}`, import.meta.url), "utf8") })),
+  ];
+
+  test("every Text element in every QML file pins Text.PlainText", () => {
+    for (const file of qmlFiles) {
+      const textCount = (file.content.match(/\bText\s*\{/g) || []).length;
+      const pinned = (file.content.match(/textFormat:\s*Text\.PlainText/g) || []).length;
+      expect({ file: file.name, pinned }).toEqual({ file: file.name, pinned: textCount });
+    }
+  });
+
+  test("never uses bare Color.<role> or named 'transparent' canvas gradient stops (Qt 6.12)", () => {
+    for (const file of qmlFiles) {
+      // Strip comments before checking bare Color.
+      const stripped = file.content.replace(/\/\/.*$/gm, "");
+      const bareColor = stripped.match(/(?<![A-Za-z0-9_.])Color\./g) || [];
+      expect({ file: file.name, bareColor: bareColor.length }).toEqual({ file: file.name, bareColor: 0 });
+      expect(stripped).not.toMatch(/addColorStop\([^)]*["']transparent["']/);
+    }
+  });
+
+  test("ui/*.qml contains zero hardcoded #rrggbb hex colors", () => {
+    for (const file of qmlFiles.filter((f) => f.name.startsWith("ui/"))) {
+      const stripped = file.content.replace(/\/\/.*$/gm, "");
+      const hexes = stripped.match(/#[0-9a-fA-F]{6}/g) || [];
+      expect({ file: file.name, hexes }).toEqual({ file: file.name, hexes: [] });
+    }
+  });
+
+  test("deviceMatchesHost does not collide unrelated IPv4 addresses on their first octet", () => {
+    const panel = qmlFiles[0].content;
+    const fn = (name: string) =>
+      panel.match(new RegExp(`function ${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n  \\}`))?.[0] || "";
+    const src = ["isIpAddress", "normalizedHost", "deviceAliases", "deviceMatchesHost"].map(fn).join("\n");
+    const matches = new Function(`${src}\nreturn deviceMatchesHost;`)() as (d: unknown, h: string) => boolean;
+
+    const devA = { name: "box-a", hostName: "box-a", dnsName: "box-a.example.ts.net", sshHost: "100.64.0.10", ips: ["100.64.0.10"] };
+    expect(matches(devA, "100.64.0.10")).toBe(true);
+    expect(matches(devA, "100.99.88.77")).toBe(false);
+    expect(matches(devA, "box-a")).toBe(true);
+    expect(matches(devA, "root@box-a.example.ts.net")).toBe(true);
+  });
+
+  test("Proxmox VE stopped guests render as calm idle while Docker/Podman/KVM stopped workloads warn", () => {
+    const panel = qmlFiles[0].content;
+    const fn = panel.match(/function containerState\([^)]*\)\s*\{[\s\S]*?\n  \}/)?.[0] || "";
+    const containerState = new Function(`${fn}\nreturn containerState;`)() as (c: unknown) => string;
+
+    expect(containerState({ runtime: "pve", state: "exited", health: "none", oomKilled: false })).toBe("idle");
+    expect(containerState({ runtime: "lxc", state: "exited", health: "none", oomKilled: false })).toBe("idle");
+    expect(containerState({ runtime: "pve", state: "running", health: "none", oomKilled: false })).toBe("pass");
+    expect(containerState({ runtime: "pve", state: "paused", health: "none", oomKilled: false })).toBe("warn");
+    expect(containerState({ runtime: "docker", state: "exited", health: "none", oomKilled: false })).toBe("warn");
+    expect(containerState({ runtime: "kvm", state: "exited", health: "none", oomKilled: false })).toBe("warn");
+    expect(containerState({ runtime: "docker", state: "running", health: "unhealthy", oomKilled: false })).toBe("fail");
+  });
+
+  test("never flags saved hosts as missing when Tailscale discovery errored out", () => {
+    const panel = qmlFiles[0].content;
+    expect(panel).toContain("root.tailnetInitialScanComplete && root.tailnetError === \"\"");
+  });
+
+  test("listens to Commons.Color signals for live IPC theme switches", () => {
+    const panel = qmlFiles[0].content;
+    expect(panel).toContain("target: Commons.Color");
+    expect(panel).toContain("function onBackgroundChanged() { themeColorsFile.reload() }");
+  });
+});

@@ -6,9 +6,9 @@ import { collectTailnetSnapshot } from "./tailnet";
 function usage(): string {
   return `Usage: server-status <status|tailnet> [--host <ssh-host>] [--compact]
 
-Collect host, Docker/Podman, and KVM/libvirt metrics from a remote server over one read-only
-SSH round trip, or discover every node from the local Tailscale network.
-Nothing is installed or written on any node.`;
+Collect host, Docker/Podman, KVM/libvirt, and Proxmox VE metrics from a remote
+server over one read-only SSH round trip, or discover every node from the local
+Tailscale network. Nothing is installed or written on any node.`;
 }
 
 async function main(): Promise<void> {

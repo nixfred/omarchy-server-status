@@ -2,10 +2,12 @@
   "schemaVersion": 1,
   "id": "io.github.nixfred.tailscale-host-monitor",
   "name": "Tailscale Host Monitor",
-  "version": "0.10.2",
+  "version": "1.0.0",
   "author": "nixfred",
   "license": "MIT",
-  "description": "Select nodes from your Tailscale network, track every device type, and collect deep Linux metrics over read-only SSH.",
+  "homepage": "https://nixfred.com",
+  "repository": "https://github.com/nixfred/omarchy-server-status",
+  "description": "Pulse-series Tailscale fleet cockpit for the Omarchy bar: monitor every tailnet node, Linux vitals, ZFS/btrfs storage pools, Docker, Podman, KVM, and Proxmox VE over read-only SSH.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "Tailscale Host Monitor",
-    "description": "Choose tailnet nodes to monitor; track Tailscale presence on every device type and deep metrics on Linux hosts.",
+    "description": "Pulse-series tailnet telemetry cockpit; tracks Tailscale presence on every device and deep agentless Linux metrics over read-only SSH.",
     "category": "Development",
     "allowMultiple": false,
     "defaultSection": "center",
@@ -27,8 +29,10 @@
       "customTailnetScanSec": 300,
       "allHostsScanPreset": "5 minutes",
       "customAllHostsScanSec": 300,
-      "panelWidth": 1000,
-      "privacyMode": false
+      "panelWidth": 1040,
+      "privacyMode": false,
+      "barStyle": "chip",
+      "animateChip": true
     },
     "schema": [
       {
@@ -36,7 +40,7 @@
         "type": "string",
         "label": "Initial SSH hosts (legacy)",
         "defaultValue": "",
-        "description": "Used only to seed the monitored-node selection. Add and remove nodes from the Tailscale picker in the panel."
+        "description": "Used only to seed the monitored-node selection. Add and remove nodes from the Nodes tab in the cockpit."
       },
       {
         "key": "hostScanPreset",
@@ -80,7 +84,7 @@
         "label": "All monitored hosts scan",
         "options": ["5 minutes", "15 minutes", "30 minutes", "1 hour", "Custom"],
         "defaultValue": "5 minutes",
-        "description": "Background SSH sweep for status dots and notifications across selected Linux hosts."
+        "description": "Background SSH sweep for status indicators and notifications across selected Linux hosts."
       },
       {
         "key": "customAllHostsScanSec",
@@ -97,17 +101,32 @@
         "type": "integer",
         "label": "Panel width",
         "min": 320,
-        "max": 1200,
+        "max": 1400,
         "step": 10,
-        "defaultValue": 1000,
-        "description": "Width of the popup panel in layout units."
+        "defaultValue": 1040,
+        "description": "Width of the cockpit popup in layout units."
+      },
+      {
+        "key": "barStyle",
+        "type": "enum",
+        "label": "Bar indicator style",
+        "options": ["chip", "icon"],
+        "defaultValue": "chip",
+        "description": "Pulse-series glowing server die (chip) or minimalist status glyph (icon)."
+      },
+      {
+        "key": "animateChip",
+        "type": "boolean",
+        "label": "Animate telemetry chip",
+        "defaultValue": true,
+        "description": "Subtle scan beam and orbital beacon on the Pulse chip (automatically disabled when Reduce Motion is enabled)."
       },
       {
         "key": "privacyMode",
         "type": "boolean",
         "label": "Privacy-safe display",
         "defaultValue": false,
-        "description": "Mask hostnames, Tailscale addresses, DNS names, container names, and remote error details for screenshots or screen sharing."
+        "description": "Mask hostnames, Tailscale addresses, DNS names, container names, failed unit names, and remote error details for screenshots or screen sharing."
       }
     ]
   }
