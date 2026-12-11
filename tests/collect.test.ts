@@ -1182,3 +1182,214 @@ describe("QML fleet-wide craft, security, and Qt 6.12 invariants", () => {
     }
   });
 });
+
+describe("comprehensive issue muteability and all-green bar icon", () => {
+  const panel = readFileSync(new URL("../Panel.qml", import.meta.url), "utf8");
+  const fn = (name: string) =>
+    panel.match(new RegExp(`function ${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n  \\}`))?.[0] || "";
+
+  // Execute the real Panel.qml alert & mute engine against synthetic fleet fixtures.
+  function createHarness(init: {
+    hostList: string[];
+    tailnetDevices: Record<string, unknown>[];
+    snapshotsByHost?: Record<string, unknown>;
+    hostFetchFailedByHost?: Record<string, boolean>;
+    mutedWarningsByHost?: Record<string, string[]>;
+    mutedHostAlerts?: string[];
+    tailnetError?: string;
+    tailnetInitialScanComplete?: boolean;
+  }) {
+    const fnNames = [
+      "isIpAddress", "normalizedHost", "deviceAliases", "deviceMatchesHost", "deviceForTarget",
+      "warningIds", "isWarningMuted", "isPatternMuted", "matchesMutePattern", "legacyWarningId",
+      "isHostMuted", "toggleWarningMute", "muteIssues", "containerWarningId",
+      "plain", "keyExpiryInfo", "displayHostName", "displayMetricLabel", "displayMetricDetail",
+      "displayContainerName", "formatBytes", "formatUptime", "levelFor", "liveCpuUtilization",
+      "sharedMountsOf", "diskShareSuffix", "diskTooltip", "hostRows", "containerState",
+      "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState", "summaryForSnapshot",
+      "filterWorkloads",
+    ];
+    for (const name of fnNames) {
+      if (!fn(name)) throw new Error(`Failed to extract function ${name} from Panel.qml`);
+    }
+    const source = fnNames.map(fn).join("\n");
+    const factory = new Function(
+      "state",
+      `
+      var hostList = state.hostList;
+      var tailnetDevices = state.tailnetDevices;
+      var snapshotsByHost = state.snapshotsByHost;
+      var hostFetchFailedByHost = state.hostFetchFailedByHost;
+      var mutedWarningsByHost = state.mutedWarningsByHost;
+      var mutedHostAlerts = state.mutedHostAlerts;
+      var tailnetError = state.tailnetError;
+      var tailnetInitialScanComplete = state.tailnetInitialScanComplete;
+      var alertPolicyRevision = 0;
+      var privacyMode = false;
+      var containers = [];
+      var writes = 0;
+      function writeSelection() { writes += 1; }
+      ${source}
+      return {
+        summaryFor,
+        summaryForSnapshot,
+        activeIssuesFor,
+        fleetActiveIssues,
+        worstState,
+        toggleWarningMute,
+        muteIssues,
+        isWarningMuted,
+        isPatternMuted,
+        filterWorkloads,
+        barState: function() {
+          var s = worstState();
+          if (s === "fail") return "fail";
+          if (s === "pass") return "pass";
+          return "warn";
+        },
+        getRevision: function() { return alertPolicyRevision; },
+        getWrites: function() { return writes; },
+        getMutedWarnings: function() { return mutedWarningsByHost; },
+      };
+      `,
+    );
+    return factory({
+      hostList: init.hostList,
+      tailnetDevices: init.tailnetDevices,
+      snapshotsByHost: init.snapshotsByHost || {},
+      hostFetchFailedByHost: init.hostFetchFailedByHost || {},
+      mutedWarningsByHost: init.mutedWarningsByHost || {},
+      mutedHostAlerts: init.mutedHostAlerts || [],
+      tailnetError: init.tailnetError || "",
+      tailnetInitialScanComplete: init.tailnetInitialScanComplete ?? true,
+    });
+  }
+
+  const healthyHost = (hostname: string) => ({
+    hostname,
+    cpuCount: 4,
+    load1: 0.2,
+    load5: 0.2,
+    load15: 0.2,
+    uptimeSeconds: 3600,
+    memTotalBytes: 10_000,
+    memAvailableBytes: 7_000,
+    swapUsedBytes: 0,
+    netRxBytes: 100,
+    netTxBytes: 100,
+    disks: [{ mount: "/", source: "/dev/vda1", fstype: "ext4", totalBytes: 10_000, usedBytes: 2_000, sharedMounts: [] }],
+    failedUnits: [],
+  });
+
+  const onlineLinux = (name: string, extra: Record<string, unknown> = {}) => ({
+    id: `id-${name}`, name, hostName: name, dnsName: `${name}.example.ts.net`,
+    sshHost: `${name}.example.ts.net`, ips: ["100.64.0.1"], os: "linux",
+    kind: "Linux server", online: true, supportsMetrics: true, ...extra,
+  });
+
+  test("every single issue type can be muted individually to turn barState green ('pass')", () => {
+    const expiringSoon = new Date(Date.now() + 5 * 86400 * 1000).toISOString();
+    const h = createHarness({
+      hostList: [
+        "cpu-box", "mem-box", "disk-box", "sysd-box", "key-box",
+        "ctr-box", "ssh-box", "nosnap-box", "off-box", "gone-box",
+      ],
+      tailnetDevices: [
+        onlineLinux("cpu-box"),
+        onlineLinux("mem-box"),
+        onlineLinux("disk-box"),
+        onlineLinux("sysd-box"),
+        onlineLinux("key-box", { keyExpiry: expiringSoon }),
+        onlineLinux("ctr-box"),
+        onlineLinux("ssh-box"),
+        onlineLinux("nosnap-box"),
+        onlineLinux("off-box", { online: false }),
+      ],
+      snapshotsByHost: {
+        "cpu-box": { schemaVersion: 1, error: "", host: { ...healthyHost("cpu-box"), load5: 4.5 }, containers: [] },
+        "mem-box": { schemaVersion: 1, error: "", host: { ...healthyHost("mem-box"), memAvailableBytes: 1_000 }, containers: [] },
+        "disk-box": { schemaVersion: 1, error: "", host: { ...healthyHost("disk-box"), disks: [{ mount: "/data", source: "/dev/vdb1", fstype: "ext4", totalBytes: 10_000, usedBytes: 8_500, sharedMounts: [] }] }, containers: [] },
+        "sysd-box": { schemaVersion: 1, error: "", host: { ...healthyHost("sysd-box"), failedUnits: ["backup.service"] }, containers: [] },
+        "key-box": { schemaVersion: 1, error: "", host: healthyHost("key-box"), containers: [] },
+        "ctr-box": { schemaVersion: 1, error: "", host: healthyHost("ctr-box"), containers: [{ runtime: "kvm", name: "win11", state: "exited", health: "none", oomKilled: false }] },
+        "ssh-box": { schemaVersion: 1, error: "ssh: connect to host ssh-box timed out", host: null, containers: [] },
+      },
+      hostFetchFailedByHost: { "ssh-box": true },
+    });
+
+    // Before muting: every single one of the 10 hosts reports a non-pass state and an active issue.
+    expect(h.barState()).toBe("fail");
+    const initialIssues = h.fleetActiveIssues();
+    expect(initialIssues.map((x: { host: string; id: string }) => `${x.host}:${x.id}`).sort()).toEqual([
+      "cpu-box:cpu",
+      "ctr-box:container-kvm-win11",
+      "disk-box:disk-/data",
+      "gone-box:not-on-tailnet",
+      "key-box:tailscale-key-expiry",
+      "mem-box:mem",
+      "nosnap-box:no-telemetry",
+      "off-box:tailscale-status",
+      "ssh-box:ssh-error",
+      "sysd-box:systemd-failed",
+    ]);
+
+    // Muting all active issues in one batch turns every single host and barState all-green ("pass").
+    h.muteIssues(initialIssues);
+    expect(h.getWrites()).toBe(1);
+    expect(h.getRevision()).toBe(1);
+    expect(h.fleetActiveIssues()).toEqual([]);
+    for (const host of ["cpu-box", "mem-box", "disk-box", "sysd-box", "key-box", "ctr-box", "ssh-box", "nosnap-box", "off-box", "gone-box"]) {
+      expect({ host, state: h.summaryFor(host) }).toEqual({ host, state: "pass" });
+    }
+    expect(h.worstState()).toBe("pass");
+    expect(h.barState()).toBe("pass");
+
+    // Unmuting any single issue immediately flips that host and barState back to non-pass.
+    h.toggleWarningMute("key-box", "tailscale-key-expiry");
+    expect(h.summaryFor("key-box")).toBe("warn");
+    expect(h.barState()).toBe("warn");
+    // Re-muting restores all-green immediately.
+    h.toggleWarningMute("key-box", "tailscale-key-expiry");
+    expect(h.barState()).toBe("pass");
+  });
+
+  test("tailnet daemon error can also be muted to restore an all-green bar icon", () => {
+    const h = createHarness({
+      hostList: ["box-a"],
+      tailnetDevices: [],
+      tailnetError: "tailscale daemon is stopped",
+      tailnetInitialScanComplete: true,
+    });
+    expect(h.barState()).toBe("warn");
+    const issues = h.fleetActiveIssues();
+    expect(issues.some((i: { host: string; id: string }) => i.host === "__tailnet__" && i.id === "tailnet-error")).toBe(true);
+    h.toggleWarningMute("__tailnet__", "tailnet-error");
+    expect(h.worstState()).toBe("pass");
+    expect(h.barState()).toBe("pass");
+  });
+
+  test("alerts workload filter places unmuted alerts before muted ones", () => {
+    const h = createHarness({
+      hostList: ["lab"],
+      tailnetDevices: [onlineLinux("lab")],
+      mutedWarningsByHost: { lab: ["container-kvm-test-drive-*"] },
+    });
+    const list = [
+      { runtime: "kvm", name: "test-drive-1", state: "exited", health: "none", oomKilled: false },
+      { runtime: "kvm", name: "test-drive-2", state: "exited", health: "none", oomKilled: false },
+      { runtime: "kvm", name: "win11-vm", state: "exited", health: "none", oomKilled: false },
+      { runtime: "kvm", name: "running-vm", state: "running", health: "none", oomKilled: false },
+    ];
+    const filtered = h.filterWorkloads(list, "alerts", "lab");
+    expect(filtered.map((c: { name: string }) => c.name)).toEqual(["win11-vm", "test-drive-1", "test-drive-2"]);
+    expect(h.isPatternMuted("lab", "container-kvm-test-drive-1")).toBe(true);
+    expect(h.isPatternMuted("lab", "container-kvm-win11-vm")).toBe(false);
+  });
+
+  test("barChip alertCount is guaranteed 0 whenever barState is pass", () => {
+    expect(panel).toContain('alertCount: root.barState === "pass" ? 0 :');
+    expect(panel).toContain('id: keyPill');
+    expect(panel).toContain('onSaveFailed:');
+    expect(panel).toContain('onSaved:');
+  });
+});

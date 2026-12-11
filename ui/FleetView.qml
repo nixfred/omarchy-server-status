@@ -23,8 +23,11 @@ Item {
     var _rev = host.alertPolicyRevision
     var _snaps = host.snapshotsByHost
     var _devs = host.monitoredDevices
+    var _failed = host.hostFetchFailedByHost
     return host.fleetRollup()
   }
+
+  readonly property var fleetIssues: host.fleetIssues
 
   readonly property var sortedDevices: {
     var _rev = host.alertPolicyRevision
@@ -197,10 +200,58 @@ Item {
         }
 
         Text {
+          visible: (root.rollup.unknown || 0) > 0
+          textFormat: Text.PlainText
+          anchors.verticalCenter: parent.verticalCenter
+          text: `${root.rollup.unknown} waiting`
+          color: root.host.stateColor("warn")
+          font.family: root.host.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+        }
+
+        Rectangle {
+          visible: root.fleetIssues.length > 0
+          anchors.verticalCenter: parent.verticalCenter
+          width: muteAllTxt.implicitWidth + Style.space(14)
+          height: Style.space(22)
+          radius: Style.space(6)
+          color: muteAllMouse.containsMouse
+            ? Util.alpha(root.host.stateColor(root.host.barState), 0.28)
+            : Util.alpha(root.host.stateColor(root.host.barState), 0.14)
+          border.width: 1
+          border.color: Util.alpha(root.host.stateColor(root.host.barState), 0.55)
+
+          Text {
+            id: muteAllTxt
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: `Mute all (${root.fleetIssues.length})`
+            color: root.host.stateColor(root.host.barState)
+            font.family: root.host.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          MouseArea {
+            id: muteAllMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.host.muteIssues(root.fleetIssues)
+
+            PanelToolTip {
+              visible: muteAllMouse.containsMouse
+              text: "Mute all " + root.fleetIssues.length + " active unmuted issue" + (root.fleetIssues.length === 1 ? "" : "s") + " across the fleet:\n" + root.host.formatIssueList(root.fleetIssues, 8)
+            }
+          }
+        }
+
+        Text {
           visible: root.rollup.containers > 0 || root.rollup.vms > 0
           textFormat: Text.PlainText
           anchors.verticalCenter: parent.verticalCenter
-          text: `${root.rollup.containers} containers · ${root.rollup.vms} VMs`
+          text: `${root.rollup.containers}c · ${root.rollup.vms}vm`
           color: root.host.inkDim
           font.family: root.host.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -372,7 +423,13 @@ Item {
               readonly property string target: root.host.configuredTarget(modelData)
               readonly property string state: root.host.hostIndicatorState(target)
               readonly property bool selected: target === root.host.activeHost
-              readonly property bool muted: root.host.isHostMuted(target)
+              readonly property bool muted: root.host.alertPolicyRevision >= 0 && root.host.isHostMuted(target)
+              readonly property var issues: {
+                var _r = root.host.alertPolicyRevision
+                var _s = root.host.snapshotsByHost
+                var _f = root.host.hostFetchFailedByHost
+                return root.host.startupSweepComplete ? root.host.activeIssuesFor(target) : []
+              }
               readonly property var metrics: {
                 var _s = root.host.snapshotsByHost
                 var _r = root.host.alertPolicyRevision
@@ -401,6 +458,11 @@ Item {
                     root.host.openTerminalFor(rowCard.target, rowCard.modelData)
                   else
                     root.host.selectHostAndView(rowCard.target, "host")
+                }
+
+                PanelToolTip {
+                  visible: rowMouse.containsMouse && (rowCard.issues.length > 0 || rowCard.muted)
+                  text: root.host.hostAlertPolicyTooltip(rowCard.target)
                 }
               }
 
@@ -490,14 +552,19 @@ Item {
                     Text {
                       textFormat: Text.PlainText
                       Layout.fillWidth: true
-                      text: rowCard.modelData.missing === true
-                        ? "Not on this tailnet"
-                        : (rowCard.metrics.uptimeText !== ""
-                            ? `${root.host.displayIp(root.host.primaryIp(rowCard.modelData))} · up ${rowCard.metrics.uptimeText}`
-                            : `${root.host.displayIp(root.host.primaryIp(rowCard.modelData)) || rowCard.modelData.kind}`)
-                      color: rowCard.modelData.missing === true ? root.host.stateColor("fail") : root.host.inkDim
+                      text: rowCard.issues.length > 0
+                        ? rowCard.issues.map(function(item) { return item.label }).slice(0, 2).join(" · ") + (rowCard.issues.length > 2 ? ` +${rowCard.issues.length - 2}` : "")
+                        : (rowCard.modelData.missing === true
+                            ? "Not on this tailnet"
+                            : (rowCard.metrics.uptimeText !== ""
+                                ? `${root.host.displayIp(root.host.primaryIp(rowCard.modelData))} · up ${rowCard.metrics.uptimeText}`
+                                : `${root.host.displayIp(root.host.primaryIp(rowCard.modelData)) || rowCard.modelData.kind}`))
+                      color: rowCard.issues.length > 0
+                        ? root.host.stateColor(rowCard.state)
+                        : (rowCard.modelData.missing === true ? root.host.stateColor("fail") : root.host.inkDim)
                       font.family: root.host.fontFamily
                       font.pixelSize: Style.font.caption
+                      font.bold: rowCard.issues.length > 0
                       elide: Text.ElideRight
                     }
                   }

@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.0.2"
+  readonly property string pluginVersion: "1.0.3"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -40,6 +40,7 @@ Panel {
   property string processOutput: ""
   property string processError: ""
   property string lastError: ""
+  property string selectionSaveError: ""
   // The backend needs the bun runtime. PATH inside the shell process is the
   // systemd user session's, not the interactive shell's, so a bare "bun"
   // command can fail to start even when bun works in a terminal. Resolve the
@@ -191,8 +192,14 @@ Panel {
   })
   readonly property var activeHistory: historyByHost[activeHost] || ({ cpu: [], mem: [], rx: [], tx: [] })
 
-  readonly property var filteredAppContainers: filterWorkloads(appContainers, workloadFilter)
-  readonly property var filteredVirtualMachines: filterWorkloads(virtualMachines, workloadFilter)
+  readonly property var filteredAppContainers: {
+    var _rev = alertPolicyRevision
+    return filterWorkloads(appContainers, workloadFilter, activeHost)
+  }
+  readonly property var filteredVirtualMachines: {
+    var _rev = alertPolicyRevision
+    return filterWorkloads(virtualMachines, workloadFilter, activeHost)
+  }
 
   readonly property var currentHostRows: hostRows(hostInfo, previousByHost[activeHost], elapsedSince(activeHost))
   readonly property var diskRows: currentHostRows.filter(function(row) {
@@ -207,11 +214,41 @@ Panel {
     var _rev = alertPolicyRevision
     var _snaps = snapshotsByHost
     var _devs = monitoredDevices
+    var _failed = hostFetchFailedByHost
+    var _tErr = tailnetError
+    var _tDone = tailnetInitialScanComplete
     return fleetRollup()
+  }
+
+  readonly property var activeHostIssues: {
+    var _rev = alertPolicyRevision
+    var _snaps = snapshotsByHost
+    var _devs = monitoredDevices
+    var _failed = hostFetchFailedByHost
+    var _tErr = tailnetError
+    var _tDone = tailnetInitialScanComplete
+    if (!startupSweepComplete || activeHost === "") return []
+    return activeIssuesFor(activeHost)
+  }
+
+  readonly property var fleetIssues: {
+    var _rev = alertPolicyRevision
+    var _snaps = snapshotsByHost
+    var _devs = monitoredDevices
+    var _failed = hostFetchFailedByHost
+    var _tErr = tailnetError
+    var _tDone = tailnetInitialScanComplete
+    if (!startupSweepComplete) return []
+    return fleetActiveIssues()
   }
 
   readonly property string barState: {
     var observedAlertPolicyRevision = alertPolicyRevision
+    var _snaps = snapshotsByHost
+    var _devs = monitoredDevices
+    var _failed = hostFetchFailedByHost
+    var _tErr = tailnetError
+    var _tDone = tailnetInitialScanComplete
     if (!startupSweepComplete) return "pass"
     var state = worstState()
     if (state === "fail") return "fail"
@@ -653,6 +690,38 @@ Panel {
     writeSelection()
   }
 
+  function isPatternMuted(hostAlias, warningId) {
+    var ids = warningIds(hostAlias)
+    var id = String(warningId || "")
+    if (id === "" || ids.indexOf(id) >= 0) return false
+    var legacy = legacyWarningId(id)
+    if (legacy !== "" && ids.indexOf(legacy) >= 0) return false
+    return matchesMutePattern(ids, id)
+  }
+
+  function muteIssues(issues) {
+    if (!(issues instanceof Array) || issues.length === 0) return
+    var nextMap = Object.assign({}, mutedWarningsByHost)
+    var changed = false
+    for (var i = 0; i < issues.length; i += 1) {
+      var item = issues[i]
+      var host = String(item && item.host || "")
+      var id = String(item && item.id || "")
+      if (host === "" || id === "") continue
+      if (isWarningMuted(host, id)) continue
+      var current = nextMap[host] instanceof Array ? nextMap[host].slice() : []
+      if (current.indexOf(id) < 0) {
+        current.push(id)
+        nextMap[host] = current
+        changed = true
+      }
+    }
+    if (!changed) return
+    mutedWarningsByHost = nextMap
+    alertPolicyRevision += 1
+    writeSelection()
+  }
+
   function containerWarningId(container) {
     var runtime = String(container && container.runtime || "docker")
     return "container-" + runtime + "-" + String(container && container.name || "")
@@ -822,9 +891,73 @@ Panel {
 
   function barStateText() {
     if (!startupSweepComplete) return startupProgressText()
+    if (hostList.length === 0) return "No hosts selected"
     if (barState === "fail") return "Critical"
-    if (barState === "warn") return "Warning / awaiting data"
+    if (barState === "warn") return "Warning"
     return "Healthy"
+  }
+
+  function formatIssueList(issues, maxItems) {
+    if (!(issues instanceof Array) || issues.length === 0) return ""
+    var limit = Math.max(1, Number(maxItems) || 6)
+    var lines = []
+    for (var i = 0; i < issues.length && i < limit; i += 1) {
+      var item = issues[i]
+      var prefix = ""
+      if (item.host && item.host !== "__tailnet__") {
+        var dev = deviceForTarget(item.host)
+        prefix = plain(displayHostName(item.host, dev ? dev.name : item.host, dev)) + ": "
+      }
+      lines.push(prefix + plain(String(item.label || item.id || "Issue")))
+    }
+    if (issues.length > limit) lines.push("+" + (issues.length - limit) + " more")
+    return lines.join("\n")
+  }
+
+  function barTooltipSuffix() {
+    if (!startupSweepComplete) return ""
+    var issues = fleetIssues
+    if (issues.length > 0) {
+      var parts = []
+      for (var i = 0; i < issues.length && i < 3; i += 1) {
+        var item = issues[i]
+        var label = String(item.label || item.id || "issue")
+        if (item.host && item.host !== "__tailnet__") {
+          var dev = deviceForTarget(item.host)
+          parts.push(displayHostName(item.host, dev ? dev.name : item.host, dev) + " (" + label + ")")
+        } else {
+          parts.push(label)
+        }
+      }
+      if (issues.length > 3) parts.push("+" + (issues.length - 3) + " more")
+      return " · " + parts.join(", ")
+    }
+    return ""
+  }
+
+  function hostAlertPolicyTooltip(hostAlias) {
+    var host = String(hostAlias || "")
+    if (host === "") return ""
+    var lines = []
+    if (isHostMuted(host)) {
+      lines.push("All alerts muted for this host · click to unmute")
+    } else {
+      var active = activeIssuesFor(host)
+      if (active.length > 0) {
+        lines.push("Active unmuted issues (" + active.length + "):")
+        for (var i = 0; i < active.length && i < 6; i += 1) lines.push("· " + plain(active[i].label))
+        if (active.length > 6) lines.push("· +" + (active.length - 6) + " more")
+      } else {
+        lines.push("No active unmuted alerts on this host")
+      }
+    }
+    var muted = warningIds(host)
+    if (muted.length > 0) {
+      lines.push("Muted rules: " + muted.length + " (click cards to toggle, E to edit)")
+    } else {
+      lines.push("Click to mute/unmute entire host")
+    }
+    return lines.join("\n")
   }
 
   function stateGlyph(state) {
@@ -1110,10 +1243,10 @@ Panel {
     return parts.join(" · ")
   }
 
-  function filterWorkloads(list, filterKey) {
+  function filterWorkloads(list, filterKey, hostAlias) {
     if (!(list instanceof Array)) return []
     if (filterKey === "all") return list
-    return list.filter(function(item) {
+    var filtered = list.filter(function(item) {
       if (!item) return false
       if (filterKey === "alerts") {
         var st = containerState(item)
@@ -1121,20 +1254,35 @@ Panel {
       }
       return String(item.runtime || "docker") === filterKey
     })
+    if (filterKey === "alerts" && hostAlias) {
+      filtered = filtered.slice().sort(function(a, b) {
+        var am = isWarningMuted(hostAlias, containerWarningId(a)) ? 1 : 0
+        var bm = isWarningMuted(hostAlias, containerWarningId(b)) ? 1 : 0
+        if (am !== bm) return am - bm
+        var as = containerState(a) === "fail" ? 0 : 1
+        var bs = containerState(b) === "fail" ? 0 : 1
+        return as - bs
+      })
+    }
+    return filtered
   }
 
   function availableWorkloadFilters() {
-    var counts = { all: containers.length, alerts: 0, docker: 0, podman: 0, lxc: 0, kvm: 0, pve: 0 }
+    var _rev = alertPolicyRevision
+    var counts = { all: containers.length, alerts: 0, unmutedAlerts: 0, docker: 0, podman: 0, lxc: 0, kvm: 0, pve: 0 }
     for (var i = 0; i < containers.length; i += 1) {
       var c = containers[i]
       if (!c) continue
       var st = containerState(c)
-      if (st === "warn" || st === "fail") counts.alerts += 1
+      if (st === "warn" || st === "fail") {
+        counts.alerts += 1
+        if (!isWarningMuted(activeHost, containerWarningId(c))) counts.unmutedAlerts += 1
+      }
       var rt = String(c.runtime || "docker")
       if (counts[rt] !== undefined) counts[rt] += 1
     }
-    var out = [{ key: "all", label: "All", count: counts.all }]
-    if (counts.alerts > 0) out.push({ key: "alerts", label: "Alerts", count: counts.alerts })
+    var out = [{ key: "all", label: "All", count: counts.all, attention: false }]
+    if (counts.alerts > 0) out.push({ key: "alerts", label: "Alerts", count: counts.alerts, attention: counts.unmutedAlerts > 0 })
     var order = [
       { key: "docker", label: "Docker" },
       { key: "podman", label: "Podman" },
@@ -1144,7 +1292,7 @@ Panel {
     ]
     for (var j = 0; j < order.length; j += 1) {
       if (counts[order[j].key] > 0)
-        out.push({ key: order[j].key, label: order[j].label, count: counts[order[j].key] })
+        out.push({ key: order[j].key, label: order[j].label, count: counts[order[j].key], attention: false })
     }
     return out
   }
@@ -1152,8 +1300,12 @@ Panel {
   function summaryFor(hostAlias) {
     if (isHostMuted(hostAlias)) return "pass"
     var device = deviceForTarget(hostAlias)
-    if (!device) return (tailnetInitialScanComplete && tailnetError === "") ? "fail" : "unknown"
-    if (device && !device.online) return "fail"
+    if (!device) {
+      if (isWarningMuted(hostAlias, "not-on-tailnet")) return "pass"
+      if (tailnetError !== "" && isWarningMuted("__tailnet__", "tailnet-error")) return "pass"
+      return (tailnetInitialScanComplete && tailnetError === "") ? "fail" : "unknown"
+    }
+    if (device && !device.online) return isWarningMuted(hostAlias, "tailscale-status") ? "pass" : "fail"
     var worst = "pass"
     var expiry = keyExpiryInfo(device)
     if (!isWarningMuted(hostAlias, "tailscale-key-expiry")) {
@@ -1161,10 +1313,13 @@ Panel {
       if (expiry.state === "warn") worst = "warn"
     }
     if (device && !device.supportsMetrics) return worst
-    if (hostFetchFailedByHost[hostAlias] === true) return "fail"
     var snap = snapshotsByHost[hostAlias]
-    if (!snap) return "unknown"
-    if (snap.error) return "fail"
+    var sshFailed = hostFetchFailedByHost[hostAlias] === true || (snap && Boolean(snap.error))
+    if (sshFailed) {
+      if (!isWarningMuted(hostAlias, "ssh-error")) return "fail"
+      if (!snap || !snap.host) return worst
+    }
+    if (!snap) return isWarningMuted(hostAlias, "no-telemetry") ? worst : "unknown"
     var rows = hostRows(snap.host, null, 0)
     for (var index = 0; index < rows.length; index += 1) {
       if (isWarningMuted(hostAlias, rows[index].id)) continue
@@ -1179,6 +1334,85 @@ Panel {
       if (state === "warn") worst = "warn"
     }
     return worst
+  }
+
+  function activeIssuesFor(hostAlias) {
+    var issues = []
+    if (isHostMuted(hostAlias)) return issues
+    var device = deviceForTarget(hostAlias)
+    if (!device) {
+      if (isWarningMuted(hostAlias, "not-on-tailnet")) return issues
+      if (tailnetError !== "" && isWarningMuted("__tailnet__", "tailnet-error")) return issues
+      if (tailnetInitialScanComplete && tailnetError === "")
+        issues.push({ host: hostAlias, id: "not-on-tailnet", state: "fail", label: "Not on tailnet" })
+      else
+        issues.push({ host: hostAlias, id: "not-on-tailnet", state: "unknown", label: "Awaiting tailnet" })
+      return issues
+    }
+    if (!device.online) {
+      if (!isWarningMuted(hostAlias, "tailscale-status"))
+        issues.push({ host: hostAlias, id: "tailscale-status", state: "fail", label: "Offline" })
+      return issues
+    }
+    var expiry = keyExpiryInfo(device)
+    if ((expiry.state === "warn" || expiry.state === "fail") && !isWarningMuted(hostAlias, "tailscale-key-expiry")) {
+      issues.push({ host: hostAlias, id: "tailscale-key-expiry", state: expiry.state, label: expiry.text })
+    }
+    if (!device.supportsMetrics) return issues
+    var snap = snapshotsByHost[hostAlias]
+    var sshFailed = hostFetchFailedByHost[hostAlias] === true || (snap && Boolean(snap.error))
+    if (sshFailed) {
+      if (!isWarningMuted(hostAlias, "ssh-error"))
+        issues.push({ host: hostAlias, id: "ssh-error", state: "fail", label: "SSH error" })
+      if (!snap || !snap.host) return issues
+    }
+    if (!snap) {
+      if (!isWarningMuted(hostAlias, "no-telemetry"))
+        issues.push({ host: hostAlias, id: "no-telemetry", state: "unknown", label: "Awaiting telemetry" })
+      return issues
+    }
+    var rows = hostRows(snap.host, null, 0)
+    for (var index = 0; index < rows.length; index += 1) {
+      if (isWarningMuted(hostAlias, rows[index].id)) continue
+      if (rows[index].state === "fail" || rows[index].state === "warn") {
+        var suffix = rows[index].value > 0
+          ? (" " + Math.round(rows[index].value * 100) + "%")
+          : (" · " + displayMetricDetail(rows[index]))
+        issues.push({
+          host: hostAlias,
+          id: rows[index].id,
+          state: rows[index].state,
+          label: displayMetricLabel(rows[index]) + suffix
+        })
+      }
+    }
+    var list = snap.containers instanceof Array ? snap.containers : []
+    for (var c = 0; c < list.length; c += 1) {
+      var cid = containerWarningId(list[c])
+      if (isWarningMuted(hostAlias, cid)) continue
+      var state = containerState(list[c])
+      if (state === "fail" || state === "warn") {
+        issues.push({
+          host: hostAlias,
+          id: cid,
+          state: state,
+          label: displayContainerName(list[c], list) + " (" + (list[c].health && list[c].health !== "none" ? list[c].health : list[c].state) + ")"
+        })
+      }
+    }
+    return issues
+  }
+
+  function fleetActiveIssues() {
+    var all = []
+    if (tailnetError !== "" && !isWarningMuted("__tailnet__", "tailnet-error")) {
+      all.push({ host: "__tailnet__", id: "tailnet-error", state: "fail", label: "Tailscale error" })
+    }
+    for (var i = 0; i < hostList.length; i += 1) {
+      var hostIssues = activeIssuesFor(hostList[i])
+      for (var j = 0; j < hostIssues.length; j += 1) all.push(hostIssues[j])
+    }
+    return all
   }
 
   function hostMetricsSummary(hostAlias) {
@@ -1248,6 +1482,7 @@ Panel {
     var online = 0
     var critical = 0
     var warning = 0
+    var unknown = 0
     var healthy = 0
     var containersTotal = 0
     var vmsTotal = 0
@@ -1261,6 +1496,7 @@ Panel {
       if (st === "fail") critical += 1
       else if (st === "warn") warning += 1
       else if (st === "pass") healthy += 1
+      else unknown += 1
       var snap = snapshotsByHost[target]
       if (snap && snap.containers instanceof Array) {
         for (var j = 0; j < snap.containers.length; j += 1) {
@@ -1272,12 +1508,12 @@ Panel {
     }
     return {
       total: total, online: online, critical: critical, warning: warning,
-      healthy: healthy, containers: containersTotal, vms: vmsTotal, muted: mutedTotal
+      unknown: unknown, healthy: healthy, containers: containersTotal, vms: vmsTotal, muted: mutedTotal
     }
   }
 
   function worstState() {
-    if (tailnetError !== "") return "unknown"
+    if (tailnetError !== "" && !isWarningMuted("__tailnet__", "tailnet-error")) return "unknown"
     var order = ["fail", "warn", "unknown", "pass"]
     var worst = "unknown"
     var rank = order.length
@@ -1573,8 +1809,8 @@ Panel {
   }
 
   function summaryForSnapshot(snap, hostAlias) {
-    if (!snap) return "unknown"
-    if (snap.error) return "fail"
+    if (!snap) return isWarningMuted(hostAlias, "no-telemetry") ? "pass" : "unknown"
+    if (snap.error) return isWarningMuted(hostAlias, "ssh-error") ? "pass" : "fail"
     var worst = "pass"
     var rows = hostRows(snap.host, null, 0)
     for (var index = 0; index < rows.length; index += 1) {
@@ -1680,6 +1916,8 @@ Panel {
       activeTab: root.activeTab,
       activeHost: root.activeHost,
       barState: root.barState,
+      activeHostState: root.activeHost !== "" ? root.hostIndicatorState(root.activeHost) : "unknown",
+      unmutedIssueCount: root.fleetIssues.length,
       monitoredCount: root.hostList.length,
       tailnetCount: root.tailnetDevices.length,
       panelWidth: panel.contentWidth,
@@ -1741,7 +1979,7 @@ Panel {
     hasVisualContent: true
     fixedWidth: vertical ? -1 : (root.barStyle === "chip" ? barChip.implicitWidth + Style.space(10) : Style.bar.iconSlot)
     fixedHeight: vertical ? (root.barStyle === "chip" ? barChip.implicitHeight + Style.space(8) : Style.bar.iconSlot) : -1
-    tooltipText: root.plain(`Tailscale Host Monitor · ${root.barStateText()} · ${root.fleetSummary.online}/${root.fleetSummary.total} online · ${root.activeDevice ? root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice) : (root.activeHost ? root.displayHostName(root.activeHost, root.activeHost, null) : "no nodes")}`)
+    tooltipText: root.plain(`Tailscale Host Monitor · ${root.barStateText()} · ${root.fleetSummary.online}/${root.fleetSummary.total} online · ${root.activeDevice ? root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice) : (root.activeHost ? root.displayHostName(root.activeHost, root.activeHost, null) : "no nodes")}${root.barTooltipSuffix()}`)
 
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) root.refreshAll()
@@ -1767,7 +2005,7 @@ Panel {
       accentTint: Commons.Color.accent
       body: Commons.Color.bar.background
       glint: root.barForeground
-      alertCount: root.fleetSummary.critical + root.fleetSummary.warning
+      alertCount: root.barState === "pass" ? 0 : Math.max(1, root.fleetSummary.critical + root.fleetSummary.warning + root.fleetSummary.unknown)
       activity: root.refreshing || root.tailnetRefreshing ? 0.9 : 0.0
       bladeA: root.fleetSummary.total > 0 ? root.fleetSummary.online / root.fleetSummary.total : 0.45
       bladeB: root.fleetSummary.total > 0 ? root.fleetSummary.healthy / root.fleetSummary.total : 0.55
@@ -1951,6 +2189,7 @@ Panel {
 
                 Text {
                   textFormat: Text.PlainText
+                  Layout.maximumWidth: Style.space(260)
                   text: root.activeTab === "host"
                     ? root.plain(root.hostInfo
                         ? root.displayHostName(root.activeHost, root.hostInfo.hostname, root.activeDevice)
@@ -1965,16 +2204,23 @@ Panel {
                   elide: Text.ElideRight
                 }
 
-                // Live status badge
+                // Live status badge (hover for exact unmuted issue breakdown)
                 Rectangle {
+                  id: headerStatusBadge
                   readonly property string badgeState: root.activeTab === "host" && root.activeHost !== ""
                     ? root.hostIndicatorState(root.activeHost)
                     : root.barState
+                  readonly property bool activeMuted: root.alertPolicyRevision >= 0 && root.activeTab === "host" && root.isHostMuted(root.activeHost)
                   readonly property string badgeLabel: !root.startupSweepComplete
                     ? "SCANNING"
-                    : (root.activeTab === "host" && root.isHostMuted(root.activeHost)
+                    : (activeMuted
                         ? "MUTED"
                         : (badgeState === "fail" ? "CRITICAL" : (badgeState === "warn" ? "WARNING" : (badgeState === "pass" ? "HEALTHY" : "WAITING"))))
+                  readonly property string badgeTip: root.activeTab === "host" && root.activeHost !== ""
+                    ? root.hostAlertPolicyTooltip(root.activeHost)
+                    : (root.fleetIssues.length > 0
+                        ? "Active fleet issues (" + root.fleetIssues.length + "):\n" + root.formatIssueList(root.fleetIssues, 8)
+                        : "All monitored nodes are healthy or muted")
                   Layout.preferredWidth: statusBadgeTxt.implicitWidth + Style.space(12)
                   Layout.preferredHeight: Style.space(19)
                   radius: height / 2
@@ -1992,6 +2238,83 @@ Panel {
                     font.pixelSize: Math.max(8, Style.font.caption - 1)
                     font.bold: true
                     font.letterSpacing: 0.7
+                  }
+
+                  MouseArea {
+                    id: statusBadgeHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.NoButton
+
+                    PanelToolTip {
+                      visible: statusBadgeHover.containsMouse && headerStatusBadge.badgeTip !== ""
+                      text: headerStatusBadge.badgeTip
+                    }
+                  }
+                }
+
+                // One-click mute for active host issues (or jump/mute for other fleet alerts)
+                Rectangle {
+                  id: headerMuteAction
+                  readonly property bool hasHostIssues: root.activeTab === "host" && root.activeHostIssues.length > 0
+                  readonly property bool hasOtherFleetIssues: root.activeTab === "host" && root.activeHostIssues.length === 0 && root.fleetIssues.length > 0
+                  readonly property bool hasGlobalIssues: root.activeTab !== "host" && root.fleetIssues.length > 0
+                  readonly property string actionState: hasHostIssues
+                    ? root.hostIndicatorState(root.activeHost)
+                    : root.barState
+                  visible: root.startupSweepComplete && (hasHostIssues || hasOtherFleetIssues || hasGlobalIssues)
+                  Layout.preferredWidth: headerMuteTxt.implicitWidth + Style.space(12)
+                  Layout.preferredHeight: Style.space(19)
+                  radius: height / 2
+                  color: headerMuteMouse.containsMouse
+                    ? Util.alpha(root.stateColor(actionState), 0.28)
+                    : Util.alpha(root.stateColor(actionState), 0.14)
+                  border.width: 1
+                  border.color: Util.alpha(root.stateColor(actionState), 0.55)
+
+                  Text {
+                    id: headerMuteTxt
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: headerMuteAction.hasHostIssues
+                      ? `MUTE ${root.activeHostIssues.length}`
+                      : (headerMuteAction.hasOtherFleetIssues
+                          ? `${root.fleetIssues.length} FLEET`
+                          : `MUTE ALL ${root.fleetIssues.length}`)
+                    color: root.stateColor(headerMuteAction.actionState)
+                    font.family: root.fontFamily
+                    font.pixelSize: Math.max(8, Style.font.caption - 1)
+                    font.bold: true
+                    font.letterSpacing: 0.5
+                  }
+
+                  MouseArea {
+                    id: headerMuteMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (headerMuteAction.hasHostIssues) {
+                        root.muteIssues(root.activeHostIssues)
+                      } else if (headerMuteAction.hasOtherFleetIssues) {
+                        var first = root.fleetIssues[0]
+                        if (first && first.host && first.host !== "__tailnet__")
+                          root.selectHost(first.host)
+                        else
+                          root.setTab("fleet")
+                      } else if (headerMuteAction.hasGlobalIssues) {
+                        root.muteIssues(root.fleetIssues)
+                      }
+                    }
+
+                    PanelToolTip {
+                      visible: headerMuteMouse.containsMouse
+                      text: headerMuteAction.hasHostIssues
+                        ? "Click to mute " + root.activeHostIssues.length + " active issue" + (root.activeHostIssues.length === 1 ? "" : "s") + " on this host:\n" + root.formatIssueList(root.activeHostIssues, 6)
+                        : (headerMuteAction.hasOtherFleetIssues
+                            ? "Bar alert from other host(s) · click to inspect:\n" + root.formatIssueList(root.fleetIssues, 6)
+                            : "Click to mute all " + root.fleetIssues.length + " active fleet issue" + (root.fleetIssues.length === 1 ? "" : "s") + ":\n" + root.formatIssueList(root.fleetIssues, 6))
+                    }
                   }
                 }
 
@@ -2099,27 +2422,84 @@ Panel {
         // ==== ERROR BANNER (visible on any tab when error active) ============
         Rectangle {
           id: errorBanner
-          readonly property string errMsg: root.displayError(root.tailnetError !== "" ? root.tailnetError : root.lastError)
+          readonly property string hostErr: root.lastError !== ""
+            ? root.lastError
+            : (root.activeHost !== "" && root.hostFetchFailedByHost[root.activeHost] === true
+                ? "SSH telemetry collection failed for this host."
+                : "")
+          readonly property string rawErr: root.selectionSaveError !== ""
+            ? root.selectionSaveError
+            : (root.tailnetError !== "" ? root.tailnetError : hostErr)
+          readonly property string errMsg: root.displayError(rawErr)
+          readonly property bool isTailnetErr: root.selectionSaveError === "" && root.tailnetError !== ""
+          readonly property bool isHostSshErr: root.selectionSaveError === "" && root.tailnetError === "" && !root.runtimeMissing && root.activeHost !== "" && hostErr !== ""
+          readonly property string muteTargetHost: isTailnetErr ? "__tailnet__" : root.activeHost
+          readonly property string muteWarningId: isTailnetErr ? "tailnet-error" : "ssh-error"
+          readonly property bool canMuteErr: isTailnetErr || isHostSshErr
+          readonly property bool errMuted: canMuteErr && root.alertPolicyRevision >= 0 && root.isWarningMuted(muteTargetHost, muteWarningId)
           visible: errMsg !== ""
           width: parent.width
-          height: errTxt.implicitHeight + Style.space(12)
+          height: Math.max(Style.space(32), errRow.implicitHeight + Style.space(12))
           radius: Style.space(7)
-          color: Util.alpha(root.urgent, 0.14)
+          color: Util.alpha(root.urgent, errMuted ? 0.08 : 0.14)
           border.width: 1
-          border.color: Util.alpha(root.urgent, 0.50)
+          border.color: errMuted ? root.cardEdge : Util.alpha(root.urgent, 0.50)
 
-          Text {
-            id: errTxt
-            textFormat: Text.PlainText
+          RowLayout {
+            id: errRow
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(10)
-            text: errorBanner.errMsg
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            spacing: Style.space(8)
+
+            Text {
+              id: errTxt
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: errorBanner.errMsg
+              color: errorBanner.errMuted ? root.inkDim : root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Rectangle {
+              visible: errorBanner.canMuteErr
+              Layout.preferredWidth: errMuteTxt.implicitWidth + Style.space(12)
+              Layout.preferredHeight: Style.space(22)
+              radius: Style.space(5)
+              color: errMuteMouse.containsMouse
+                ? Util.alpha(errorBanner.errMuted ? root.ink : root.urgent, 0.22)
+                : Util.alpha(errorBanner.errMuted ? root.ink : root.urgent, 0.12)
+              border.width: 1
+              border.color: errorBanner.errMuted ? root.cardEdge : Util.alpha(root.urgent, 0.55)
+
+              Text {
+                id: errMuteTxt
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: errorBanner.errMuted ? "MUTED" : "MUTE"
+                color: errorBanner.errMuted ? root.inkMuted : root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+
+              MouseArea {
+                id: errMuteMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.toggleWarningMute(errorBanner.muteTargetHost, errorBanner.muteWarningId)
+
+                PanelToolTip {
+                  visible: errMuteMouse.containsMouse
+                  text: errorBanner.errMuted ? "Error alert muted · click to unmute" : "Click to mute this error alert"
+                }
+              }
+            }
           }
         }
 
@@ -2203,7 +2583,7 @@ Panel {
                   }
 
                   Text {
-                    visible: root.isHostMuted(parent.parent.target)
+                    visible: root.alertPolicyRevision >= 0 && root.isHostMuted(parent.parent.target)
                     textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
                     text: "󰂛"
@@ -2390,12 +2770,14 @@ Panel {
               }
 
               InfoField {
-                readonly property int mutedItemCount: root.warningIds(root.activeHost).length
-                Layout.preferredWidth: Style.space(126)
+                readonly property int mutedItemCount: root.alertPolicyRevision >= 0 ? root.warningIds(root.activeHost).length : 0
+                readonly property bool hostMuted: root.alertPolicyRevision >= 0 && root.isHostMuted(root.activeHost)
+                Layout.preferredWidth: Style.space(134)
                 label: mutedItemCount > 0 ? `ALERTS · ${mutedItemCount} MUTED` : "HOST ALERTS · CLICK"
-                value: root.isHostMuted(root.activeHost) ? "Muted" : "Active"
-                valueColor: root.isHostMuted(root.activeHost) ? root.inkMuted : root.stateColor("pass")
+                value: hostMuted ? "Muted" : "Active"
+                valueColor: hostMuted ? root.inkMuted : root.stateColor("pass")
                 clickable: root.activeHost !== ""
+                tooltipText: root.alertPolicyRevision >= 0 ? root.hostAlertPolicyTooltip(root.activeHost) : ""
                 onActivated: root.toggleHostMute(root.activeHost)
               }
             }
@@ -2413,7 +2795,7 @@ Panel {
               id: cpuCard
               readonly property var m: root.cpuMetric
               readonly property string mState: m ? String(m.state) : "unknown"
-              readonly property bool mMuted: m ? root.isWarningMuted(root.activeHost, "cpu") : false
+              readonly property bool mMuted: m ? (root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "cpu")) : false
               readonly property bool canMute: mMuted || mState === "warn" || mState === "fail"
               readonly property real gaugeVal: m ? (m.liveUtil !== null && m.liveUtil !== undefined ? m.liveUtil : m.value) : 0
               readonly property string gaugeText: m
@@ -2425,9 +2807,9 @@ Panel {
               Layout.fillWidth: true
               Layout.preferredHeight: Style.space(116)
               radius: Style.space(10)
-              color: root.card
+              color: cpuMouse.containsMouse && canMute ? root.cardHover : root.card
               border.width: 1
-              border.color: canMute ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
+              border.color: !mMuted && (mState === "warn" || mState === "fail") ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
 
               RowLayout {
                 anchors.fill: parent
@@ -2477,14 +2859,24 @@ Panel {
                       font.pixelSize: Style.font.caption
                       font.bold: true
                     }
-                    Text {
+                    Rectangle {
                       visible: cpuCard.canMute
-                      textFormat: Text.PlainText
-                      text: cpuCard.mMuted ? "MUTED" : "MUTE"
-                      color: cpuCard.mMuted ? root.inkMuted : root.stateColor(cpuCard.mState)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
+                      Layout.preferredWidth: cpuMuteLbl.implicitWidth + Style.space(8)
+                      Layout.preferredHeight: Style.space(16)
+                      radius: Style.space(4)
+                      color: cpuCard.mMuted ? Util.alpha(root.ink, 0.08) : Util.alpha(root.stateColor(cpuCard.mState), 0.18)
+                      border.width: 1
+                      border.color: cpuCard.mMuted ? root.cardEdge : Util.alpha(root.stateColor(cpuCard.mState), 0.50)
+                      Text {
+                        id: cpuMuteLbl
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: cpuCard.mMuted ? "MUTED" : "MUTE"
+                        color: cpuCard.mMuted ? root.inkMuted : root.stateColor(cpuCard.mState)
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
                     }
                   }
 
@@ -2515,10 +2907,17 @@ Panel {
               }
 
               MouseArea {
+                id: cpuMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 acceptedButtons: cpuCard.canMute ? Qt.LeftButton : Qt.NoButton
                 cursorShape: cpuCard.canMute ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: root.toggleWarningMute(root.activeHost, "cpu")
+
+                PanelToolTip {
+                  visible: cpuMouse.containsMouse && cpuCard.canMute
+                  text: cpuCard.mMuted ? "CPU alert muted · click to unmute" : "Click to mute CPU alert for this host"
+                }
               }
             }
 
@@ -2527,16 +2926,16 @@ Panel {
               id: memCard
               readonly property var m: root.memMetric
               readonly property string mState: m ? String(m.state) : "unknown"
-              readonly property bool mMuted: m ? root.isWarningMuted(root.activeHost, "mem") : false
+              readonly property bool mMuted: m ? (root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "mem")) : false
               readonly property bool canMute: mMuted || mState === "warn" || mState === "fail"
               readonly property real memVal: m ? m.value : 0
 
               Layout.fillWidth: true
               Layout.preferredHeight: Style.space(116)
               radius: Style.space(10)
-              color: root.card
+              color: memMouse.containsMouse && canMute ? root.cardHover : root.card
               border.width: 1
-              border.color: canMute ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
+              border.color: !mMuted && (mState === "warn" || mState === "fail") ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
 
               RowLayout {
                 anchors.fill: parent
@@ -2585,14 +2984,24 @@ Panel {
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                     }
-                    Text {
+                    Rectangle {
                       visible: memCard.canMute
-                      textFormat: Text.PlainText
-                      text: memCard.mMuted ? "MUTED" : "MUTE"
-                      color: memCard.mMuted ? root.inkMuted : root.stateColor(memCard.mState)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
+                      Layout.preferredWidth: memMuteLbl.implicitWidth + Style.space(8)
+                      Layout.preferredHeight: Style.space(16)
+                      radius: Style.space(4)
+                      color: memCard.mMuted ? Util.alpha(root.ink, 0.08) : Util.alpha(root.stateColor(memCard.mState), 0.18)
+                      border.width: 1
+                      border.color: memCard.mMuted ? root.cardEdge : Util.alpha(root.stateColor(memCard.mState), 0.50)
+                      Text {
+                        id: memMuteLbl
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: memCard.mMuted ? "MUTED" : "MUTE"
+                        color: memCard.mMuted ? root.inkMuted : root.stateColor(memCard.mState)
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
                     }
                   }
 
@@ -2623,10 +3032,17 @@ Panel {
               }
 
               MouseArea {
+                id: memMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 acceptedButtons: memCard.canMute ? Qt.LeftButton : Qt.NoButton
                 cursorShape: memCard.canMute ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: root.toggleWarningMute(root.activeHost, "mem")
+
+                PanelToolTip {
+                  visible: memMouse.containsMouse && memCard.canMute
+                  text: memCard.mMuted ? "Memory alert muted · click to unmute" : "Click to mute memory alert for this host"
+                }
               }
             }
 
@@ -2634,14 +3050,22 @@ Panel {
             Rectangle {
               id: netSysCard
               readonly property var sm: root.systemdMetric
-              readonly property bool smMuted: sm ? root.isWarningMuted(root.activeHost, "systemd-failed") : false
+              readonly property bool smMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "systemd-failed")
+              readonly property bool showSystemdPill: sm !== null || smMuted
+              readonly property var keyExp: root.keyExpiryInfo(root.activeDevice)
+              readonly property bool keyAlert: keyExp.state === "warn" || keyExp.state === "fail"
+              readonly property bool keyMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "tailscale-key-expiry")
+              readonly property bool showKeyPill: keyAlert || keyMuted
+              readonly property string netCardAlertState: (keyAlert && !keyMuted && keyExp.state === "fail")
+                ? "fail"
+                : ((sm !== null && !smMuted) || (keyAlert && !keyMuted) ? "warn" : "")
 
               Layout.fillWidth: true
               Layout.preferredHeight: Style.space(116)
               radius: Style.space(10)
               color: root.card
               border.width: 1
-              border.color: sm ? Util.alpha(root.stateColor("warn"), 0.58) : root.cardEdge
+              border.color: netCardAlertState !== "" ? Util.alpha(root.stateColor(netCardAlertState), 0.58) : root.cardEdge
 
               ColumnLayout {
                 anchors.fill: parent
@@ -2700,19 +3124,21 @@ Panel {
                   mutedColor: root.inkMuted
                 }
 
-                // Systemd status or Key expiry line
+                // Systemd status & Tailscale key expiry pills (both independently muteable)
                 RowLayout {
                   Layout.fillWidth: true
-                  spacing: Style.space(6)
+                  spacing: Style.space(5)
 
                   Rectangle {
-                    visible: netSysCard.sm !== null
+                    visible: netSysCard.showSystemdPill
                     Layout.fillWidth: true
                     Layout.preferredHeight: Style.space(20)
                     radius: Style.space(5)
-                    color: Util.alpha(root.stateColor("warn"), 0.16)
+                    color: systemdMouse.containsMouse
+                      ? Util.alpha(netSysCard.sm !== null ? root.stateColor("warn") : root.ink, 0.22)
+                      : Util.alpha(netSysCard.sm !== null ? root.stateColor("warn") : root.ink, netSysCard.smMuted ? 0.08 : 0.16)
                     border.width: 1
-                    border.color: Util.alpha(root.stateColor("warn"), 0.50)
+                    border.color: netSysCard.smMuted ? root.cardEdge : Util.alpha(root.stateColor("warn"), 0.50)
 
                     RowLayout {
                       anchors.fill: parent
@@ -2723,8 +3149,8 @@ Panel {
                       Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
-                        text: netSysCard.sm ? root.displayMetricDetail(netSysCard.sm) : ""
-                        color: root.stateColor("warn")
+                        text: netSysCard.sm ? root.displayMetricDetail(netSysCard.sm) : "systemd clean"
+                        color: netSysCard.sm !== null ? root.stateColor("warn") : root.inkDim
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -2749,25 +3175,76 @@ Panel {
                       onClicked: root.toggleWarningMute(root.activeHost, "systemd-failed")
 
                       PanelToolTip {
-                        visible: systemdMouse.containsMouse && netSysCard.sm !== null
-                        text: netSysCard.sm ? root.displayMetricTooltip(netSysCard.sm) : ""
+                        visible: systemdMouse.containsMouse
+                        text: netSysCard.sm
+                          ? root.displayMetricTooltip(netSysCard.sm) + (netSysCard.smMuted ? "\nMuted · click to unmute" : "\nClick to mute")
+                          : "Systemd alert muted · click to unmute"
+                      }
+                    }
+                  }
+
+                  Rectangle {
+                    id: keyPill
+                    visible: netSysCard.showKeyPill
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(20)
+                    radius: Style.space(5)
+                    readonly property string pillState: netSysCard.keyAlert ? netSysCard.keyExp.state : "pass"
+                    color: keyMouse.containsMouse
+                      ? Util.alpha(netSysCard.keyAlert ? root.stateColor(pillState) : root.ink, 0.22)
+                      : Util.alpha(netSysCard.keyAlert ? root.stateColor(pillState) : root.ink, netSysCard.keyMuted ? 0.08 : 0.16)
+                    border.width: 1
+                    border.color: netSysCard.keyMuted ? root.cardEdge : Util.alpha(root.stateColor(pillState), 0.55)
+
+                    RowLayout {
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      spacing: Style.space(4)
+
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        text: netSysCard.keyAlert ? netSysCard.keyExp.text : "Node key ok"
+                        color: netSysCard.keyAlert ? root.stateColor(keyPill.pillState) : root.inkDim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: netSysCard.keyMuted ? "MUTED" : "MUTE"
+                        color: netSysCard.keyMuted ? root.inkMuted : root.stateColor(keyPill.pillState)
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
+                    }
+
+                    MouseArea {
+                      id: keyMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleWarningMute(root.activeHost, "tailscale-key-expiry")
+
+                      PanelToolTip {
+                        visible: keyMouse.containsMouse
+                        text: netSysCard.keyMuted
+                          ? "Tailscale key expiry alert muted · click to unmute"
+                          : "Tailscale node key expiry · click to mute"
                       }
                     }
                   }
 
                   Text {
-                    visible: netSysCard.sm === null
+                    visible: !netSysCard.showSystemdPill && !netSysCard.showKeyPill
                     textFormat: Text.PlainText
                     Layout.fillWidth: true
-                    text: {
-                      var exp = root.keyExpiryInfo(root.activeDevice)
-                      if (exp.text !== "" && exp.state !== "pass") return exp.text
-                      return root.hostInfo && root.hostInfo.kernel ? `kernel ${root.hostInfo.kernel}` : "systemd clean"
-                    }
-                    color: {
-                      var exp = root.keyExpiryInfo(root.activeDevice)
-                      return exp.state !== "pass" ? root.stateColor(exp.state) : root.inkDim
-                    }
+                    text: root.hostInfo && root.hostInfo.kernel ? `kernel ${root.hostInfo.kernel}` : "systemd clean"
+                    color: root.inkDim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
@@ -2845,23 +3322,73 @@ Panel {
 
           // Loading placeholder for online Linux host with no cached snapshot yet
           Rectangle {
+            id: noTelemetryCard
+            readonly property bool noTelMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "no-telemetry")
             width: parent.width
             height: Style.space(58)
             radius: Style.space(10)
-            color: root.card
+            color: noTelMouse.containsMouse ? root.cardHover : root.card
             border.width: 1
-            border.color: root.cardEdge
+            border.color: !noTelMuted && root.startupSweepComplete ? Util.alpha(root.stateColor("warn"), 0.50) : root.cardEdge
             visible: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && !root.hostInfo
 
-            Text {
-              textFormat: Text.PlainText
-              anchors.centerIn: parent
-              text: root.refreshing
-                ? `Collecting telemetry from ${root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice)}…`
-                : "Host telemetry is not available yet. Press r to scan."
-              color: root.inkDim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(14)
+              anchors.rightMargin: Style.space(14)
+              spacing: Style.space(10)
+
+              Text {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: root.refreshing
+                  ? `Collecting telemetry from ${root.displayHostName(root.activeHost, root.activeDevice.name, root.activeDevice)}…`
+                  : "Host telemetry is not available yet. Press r to scan."
+                color: root.inkDim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideRight
+              }
+
+              Rectangle {
+                visible: root.activeHost !== ""
+                Layout.preferredWidth: noTelMuteTxt.implicitWidth + Style.space(12)
+                Layout.preferredHeight: Style.space(22)
+                radius: Style.space(5)
+                color: noTelemetryCard.noTelMuted
+                  ? Util.alpha(root.ink, 0.08)
+                  : Util.alpha(root.stateColor("warn"), 0.16)
+                border.width: 1
+                border.color: noTelemetryCard.noTelMuted
+                  ? root.cardEdge
+                  : Util.alpha(root.stateColor("warn"), 0.55)
+
+                Text {
+                  id: noTelMuteTxt
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: noTelemetryCard.noTelMuted ? "MUTED" : "MUTE"
+                  color: noTelemetryCard.noTelMuted ? root.inkMuted : root.stateColor("warn")
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+            }
+
+            MouseArea {
+              id: noTelMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.toggleWarningMute(root.activeHost, "no-telemetry")
+
+              PanelToolTip {
+                visible: noTelMouse.containsMouse
+                text: noTelemetryCard.noTelMuted
+                  ? "Missing-telemetry alert muted · click to unmute"
+                  : "Click to mute missing-telemetry alert for this host"
+              }
             }
           }
 
@@ -2903,12 +3430,17 @@ Panel {
                     id: wfPill
                     required property var modelData
                     readonly property bool active: root.workloadFilter === modelData.key
+                    readonly property bool attention: modelData.attention === true
                     width: wfRow.implicitWidth + Style.space(12)
                     height: Style.space(22)
                     radius: Style.space(5)
-                    color: active ? Util.alpha(Commons.Color.accent, 0.22) : (wfMouse.containsMouse ? root.cardHover : root.card)
+                    color: active
+                      ? Util.alpha(attention ? root.stateColor("warn") : Commons.Color.accent, 0.22)
+                      : (wfMouse.containsMouse ? root.cardHover : (attention ? Util.alpha(root.stateColor("warn"), 0.10) : root.card))
                     border.width: 1
-                    border.color: active ? Commons.Color.accent : root.cardEdge
+                    border.color: active
+                      ? (attention ? root.stateColor("warn") : Commons.Color.accent)
+                      : (attention ? Util.alpha(root.stateColor("warn"), 0.55) : root.cardEdge)
 
                     Row {
                       id: wfRow
@@ -3088,7 +3620,10 @@ Panel {
                   width: Math.floor((availableInfoFlow.width - Style.space(6) * (availableInfoFlow.cols - 1)) / availableInfoFlow.cols)
                   metric: modelData
                   hostAlias: root.activeHost
-                  allowMute: String(modelData && modelData.id || "") === "tailscale-key-expiry"
+                  allowMute: {
+                    var id = String(modelData && modelData.id || "")
+                    return id === "tailscale-key-expiry" || id === "tailscale-status" || id === "not-on-tailnet"
+                  }
                 }
               }
             }
@@ -3353,6 +3888,8 @@ Panel {
     printErrors: false
     onLoaded: root.loadSelection(text())
     onLoadFailed: root.loadSelection("")
+    onSaved: root.selectionSaveError = ""
+    onSaveFailed: root.selectionSaveError = "Could not save alert settings to " + root.selectionPath
     onFileChanged: reload()
   }
 
@@ -3481,6 +4018,7 @@ Panel {
     required property string value
     property color valueColor: root.ink
     property bool clickable: false
+    property string tooltipText: ""
     signal activated()
     implicitHeight: infoFieldContent.implicitHeight
 
@@ -3516,10 +4054,17 @@ Panel {
     }
 
     MouseArea {
+      id: infoMouse
       anchors.fill: parent
-      enabled: infoField.clickable
-      cursorShape: Qt.PointingHandCursor
+      hoverEnabled: infoField.tooltipText !== "" || infoField.clickable
+      acceptedButtons: infoField.clickable ? Qt.LeftButton : Qt.NoButton
+      cursorShape: infoField.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
       onClicked: infoField.activated()
+
+      PanelToolTip {
+        visible: infoMouse.containsMouse && infoField.tooltipText !== ""
+        text: infoField.tooltipText
+      }
     }
   }
 
@@ -3528,17 +4073,22 @@ Panel {
     required property var metric
     property string hostAlias: root.activeHost
     property bool allowMute: false
-    readonly property bool muted: allowMute && root.isWarningMuted(hostAlias, String(metric.id || ""))
+    readonly property bool muted: allowMute && root.alertPolicyRevision >= 0 && root.isWarningMuted(hostAlias, String(metric.id || ""))
     readonly property bool canToggleMute: allowMute && (muted || metric.state === "warn" || metric.state === "fail")
     // Muting changes alert policy only. The card keeps rendering the actual
     // state, value, detail, and capacity color so no host information is lost.
     readonly property string displayState: String(metric.state || "unknown")
-    readonly property string tooltipText: root.displayMetricTooltip(metric)
+    readonly property string tooltipText: {
+      var base = root.displayMetricTooltip(metric)
+      if (!canToggleMute) return base
+      var hint = muted ? "Muted · click to unmute" : "Click to mute this alert"
+      return base !== "" ? base + "\n" + hint : hint
+    }
     implicitHeight: Style.space(62)
     radius: Style.space(8)
     color: metricHover.containsMouse ? root.cardHover : root.card
     border.width: 1
-    border.color: canToggleMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
+    border.color: !muted && (displayState === "warn" || displayState === "fail") && allowMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
 
     Column {
       anchors.fill: parent
@@ -3665,16 +4215,24 @@ Panel {
     required property var container
     readonly property string healthState: root.containerState(container)
     readonly property string warningId: root.containerWarningId(container)
-    readonly property bool muted: root.isWarningMuted(root.activeHost, warningId)
+    readonly property bool muted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, warningId)
+    readonly property bool patternMuted: root.alertPolicyRevision >= 0 && root.isPatternMuted(root.activeHost, warningId)
     readonly property bool canToggleMute: muted || healthState === "warn" || healthState === "fail"
     readonly property string displayState: healthState
-    readonly property string tipText: root.containerTooltip(container)
+    readonly property string tipText: {
+      var base = root.containerTooltip(container)
+      if (!canToggleMute) return base
+      var hint = patternMuted
+        ? "Muted by prefix pattern in selection file (press E to edit)"
+        : (muted ? "Muted · click to unmute" : "Click to mute this alert")
+      return base !== "" ? base + "\n" + hint : hint
+    }
 
     implicitHeight: Style.space(52)
     radius: Style.space(8)
     color: containerMouse.containsMouse ? root.cardHover : root.card
     border.width: 1
-    border.color: canToggleMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
+    border.color: !muted && (displayState === "warn" || displayState === "fail") ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
     opacity: healthState === "idle" ? 0.72 : 1.0
 
     RowLayout {
@@ -3771,16 +4329,24 @@ Panel {
     required property var vm
     readonly property string healthState: root.containerState(vm)
     readonly property string warningId: root.containerWarningId(vm)
-    readonly property bool muted: root.isWarningMuted(root.activeHost, warningId)
+    readonly property bool muted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, warningId)
+    readonly property bool patternMuted: root.alertPolicyRevision >= 0 && root.isPatternMuted(root.activeHost, warningId)
     readonly property bool canToggleMute: muted || healthState === "warn" || healthState === "fail"
     readonly property string displayState: healthState
-    readonly property string tipText: root.containerTooltip(vm)
+    readonly property string tipText: {
+      var base = root.containerTooltip(vm)
+      if (!canToggleMute) return base
+      var hint = patternMuted
+        ? "Muted by prefix pattern in selection file (press E to edit)"
+        : (muted ? "Muted · click to unmute" : "Click to mute this alert")
+      return base !== "" ? base + "\n" + hint : hint
+    }
 
     implicitHeight: Style.space(52)
     radius: Style.space(8)
     color: vmMouse.containsMouse ? root.cardHover : root.card
     border.width: 1
-    border.color: canToggleMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
+    border.color: !muted && (displayState === "warn" || displayState === "fail") ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
     opacity: healthState === "idle" ? 0.72 : 1.0
 
     RowLayout {
