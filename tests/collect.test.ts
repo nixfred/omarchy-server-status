@@ -1392,4 +1392,13 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
     expect(panel).toContain('onSaveFailed:');
     expect(panel).toContain('onSaved:');
   });
+
+  test("measures host chrome accurately and keeps all storage/workload lists reachable", () => {
+    expect(panel).toContain("readonly property real hostFixedHeight:");
+    expect(panel).toContain("readonly property real diskViewportHeight:");
+    expect(panel).toContain("readonly property real workloadViewportHeight:");
+    expect(panel).toContain("id: panelFlick");
+    expect(panel).toContain("diskFlick.contentY = 0");
+    expect(panel).toContain("workloadFlick.contentY = 0");
+  });
 });

@@ -50,7 +50,7 @@ Item {
     id: dial
     anchors.top: parent.top
     anchors.horizontalCenter: parent.horizontalCenter
-    width: Math.min(parent.width, Style.space(76))
+    width: Math.min(parent.width, Math.max(Style.space(52), parent.height - (root.subText !== "" ? Style.space(10) : 0)))
     height: width
     onWidthChanged: root.repaint()
     onHeightChanged: root.repaint()

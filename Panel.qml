@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.0.3"
+  readonly property string pluginVersion: "1.0.4"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -256,10 +256,10 @@ Panel {
     return "warn"
   }
 
-  // Dynamic viewport headroom (Law 17: zero page scrolling, zero clipping on
-  // 1600x1000 logical gus and 1920x1080 vic).
+  // Dynamic viewport headroom (Law 17: zero page scrolling and zero clipping
+  // on 1600x1000 logical gus and 1920x1080 vic; leaves a 4px rounding buffer).
   readonly property real availableViewportHeight: panel.availableCardHeight > 0
-    ? Math.max(Style.space(420), panel.availableCardHeight - panel.verticalContentInset)
+    ? Math.max(240, panel.availableCardHeight - panel.verticalContentInset - 4)
     : Style.space(840)
 
   implicitWidth: button.implicitWidth
@@ -1572,6 +1572,9 @@ Panel {
     if (activeHost === hostAlias) return
     activeHost = hostAlias
     workloadFilter = "all"
+    if (typeof diskFlick !== "undefined" && diskFlick) diskFlick.contentY = 0
+    if (typeof workloadFlick !== "undefined" && workloadFlick) workloadFlick.contentY = 0
+    if (typeof panelFlick !== "undefined" && panelFlick) panelFlick.contentY = 0
     lastError = (snapshotsByHost[hostAlias] && snapshotsByHost[hostAlias].error) ? snapshotsByHost[hostAlias].error : ""
     writeSelection()
     refreshSelectedHost(false)
@@ -1924,7 +1927,11 @@ Panel {
       panelHeight: panel.contentHeight,
       contentNeeded: Math.round(contentColumn.implicitHeight),
       availableHeight: Math.round(panel.availableCardHeight),
+      availableViewport: Math.round(root.availableViewportHeight),
       availableWidth: Math.round(panel.availableCardWidth),
+      pageScrollActive: panelFlick.contentHeight > panelFlick.height + 1,
+      diskScrollActive: diskFlick.contentHeight > diskFlick.height + 1,
+      workloadScrollActive: workloadFlick.contentHeight > workloadFlick.height + 1,
       themeGuard: root.statusColors.themed ? "themed" : "fallback",
       themeReason: root.statusColors.reason
     })
@@ -2143,27 +2150,95 @@ Panel {
         }
       }
 
-      Column {
-        id: contentColumn
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Style.space(10)
+      Flickable {
+        id: panelFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: contentColumn.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height + 1
+        clip: true
+
+        WheelHandler {
+          onWheel: function(event) {
+            if (panelFlick.contentHeight > panelFlick.height + 1)
+              root.scrollFlickable(panelFlick, event, Style.space(64))
+            else
+              event.accepted = false
+          }
+        }
+
+        Column {
+          id: contentColumn
+          width: panelFlick.width
+          spacing: Style.space(6)
+
+          // Exact measured height of non-list chrome on the Host tab so storage
+          // and workload viewports fit inside availableViewportHeight with zero
+          // clipping below the bottom of the popup.
+          readonly property real tabBodyMaxHeight: Math.max(
+            Style.space(180),
+            root.availableViewportHeight
+              - headerBar.height
+              - headerSep.implicitHeight
+              - (errorBanner.visible ? errorBanner.height + contentColumn.spacing : 0)
+              - footerBar.height
+              - contentColumn.spacing * 3
+          )
+
+          readonly property real hostFixedHeight: {
+            var sp = contentColumn.spacing
+            var hsp = hostTabBody.spacing
+            var outerFixed = headerBar.height + headerSep.implicitHeight + footerBar.height
+              + sp * (errorBanner.visible ? 4 : 3)
+              + (errorBanner.visible ? errorBanner.height : 0)
+
+            var sections = 1
+            var innerFixed = monitoredFlow.implicitHeight
+            if (statusRibbon.visible) { innerFixed += statusRibbon.height; sections += 1 }
+            if (vitalsRow.visible) { innerFixed += vitalsRow.implicitHeight; sections += 1 }
+            if (storageSection.visible) { innerFixed += storageHeader.implicitHeight + storageSection.spacing; sections += 1 }
+            if (noTelemetryCard.visible) { innerFixed += noTelemetryCard.height; sections += 1 }
+            if (workloadsSection.visible) { innerFixed += workloadsHeader.height + workloadsSection.spacing; sections += 1 }
+            innerFixed += Math.max(0, sections - 1) * hsp
+
+            return outerFixed + innerFixed
+          }
+
+          readonly property real hostListsBudget: Math.max(0, root.availableViewportHeight - hostFixedHeight)
+          readonly property real diskNatural: storageSection.visible ? (diskFlow.implicitHeight + Style.space(3)) : 0
+          readonly property real workloadNatural: workloadsSection.visible ? (workloadCol.implicitHeight + Style.space(3)) : 0
+
+          readonly property real diskViewportHeight: {
+            if (!storageSection.visible) return 0
+            if (!workloadsSection.visible) return Math.min(diskNatural, Math.max(Style.space(46), hostListsBudget))
+            if (diskNatural + workloadNatural <= hostListsBudget) return diskNatural
+            var minWorkloadShare = Math.min(workloadNatural, Math.max(Style.space(84), Math.floor(hostListsBudget * 0.54)))
+            var maxDiskShare = Math.max(Style.space(46), hostListsBudget - minWorkloadShare)
+            return Math.min(diskNatural, maxDiskShare)
+          }
+
+          readonly property real workloadViewportHeight: {
+            if (!workloadsSection.visible) return 0
+            var remaining = hostListsBudget - diskViewportHeight
+            if (workloadNatural <= remaining) return workloadNatural
+            return Math.max(Style.space(84), remaining)
+          }
 
         // ==== ROW 1: Pulse Command Header ====================================
         Item {
           id: headerBar
           width: parent.width
-          height: Style.space(48)
+          height: Style.space(38)
 
           RowLayout {
             anchors.fill: parent
-            spacing: Style.space(12)
+            spacing: Style.space(10)
 
             // Glowing emblem
             HostChip {
-              Layout.preferredWidth: Style.space(42)
-              Layout.preferredHeight: Style.space(42)
+              Layout.preferredWidth: Style.space(34)
+              Layout.preferredHeight: Style.space(34)
               compact: false
               animate: root.animateChip
               tint: root.activeHost === ""
@@ -2414,6 +2489,7 @@ Panel {
         }
 
         PanelSeparator {
+          id: headerSep
           width: parent.width
           foreground: root.ink
           strength: 0.14
@@ -2507,14 +2583,14 @@ Panel {
         Column {
           id: hostTabBody
           width: parent.width
-          spacing: Style.space(10)
+          spacing: Style.space(6)
           visible: root.activeTab === "host"
 
           // Monitored Host Rail (chips with drag-to-reorder & right-click SSH)
           Flow {
             id: monitoredFlow
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(5)
 
             PanelSectionHeader {
               width: monitoredFlow.width
@@ -2532,8 +2608,8 @@ Panel {
                 readonly property string target: root.configuredTarget(modelData)
                 readonly property bool active: target === root.activeHost
                 readonly property string chipState: root.hostIndicatorState(target)
-                width: monitoredChipContent.implicitWidth + Style.space(18)
-                height: monitoredChipContent.implicitHeight + Style.space(10)
+                width: monitoredChipContent.implicitWidth + Style.space(14)
+                height: monitoredChipContent.implicitHeight + Style.space(6)
                 radius: height / 2
                 color: active
                   ? Util.alpha(root.stateColor(chipState), 0.22)
@@ -2678,8 +2754,8 @@ Panel {
 
             Rectangle {
               id: manageNodesButton
-              width: manageNodesLabel.implicitWidth + Style.space(16)
-              height: Style.space(26)
+              width: manageNodesLabel.implicitWidth + Style.space(14)
+              height: Style.space(22)
               radius: height / 2
               color: manageNodesMouse.containsMouse ? Util.alpha(Commons.Color.accent, 0.22) : root.card
               border.width: 1
@@ -2710,8 +2786,8 @@ Panel {
           Rectangle {
             id: statusRibbon
             width: parent.width
-            height: Style.space(58)
-            radius: Style.space(10)
+            height: Style.space(38)
+            radius: Style.space(8)
             color: root.wellBg
             border.width: 1
             border.color: Util.alpha(root.stateColor(root.hostIndicatorState(root.activeHost)), 0.42)
@@ -2719,9 +2795,9 @@ Panel {
 
             RowLayout {
               anchors.fill: parent
-              anchors.leftMargin: Style.space(14)
-              anchors.rightMargin: Style.space(14)
-              spacing: Style.space(14)
+              anchors.leftMargin: Style.space(12)
+              anchors.rightMargin: Style.space(12)
+              spacing: Style.space(12)
 
               InfoField {
                 Layout.preferredWidth: Style.space(118)
@@ -2805,20 +2881,20 @@ Panel {
                 : "--"
 
               Layout.fillWidth: true
-              Layout.preferredHeight: Style.space(116)
-              radius: Style.space(10)
+              Layout.preferredHeight: Style.space(86)
+              radius: Style.space(9)
               color: cpuMouse.containsMouse && canMute ? root.cardHover : root.card
               border.width: 1
               border.color: !mMuted && (mState === "warn" || mState === "fail") ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
 
               RowLayout {
                 anchors.fill: parent
-                anchors.margins: Style.space(10)
-                spacing: Style.space(10)
+                anchors.margins: Style.space(6)
+                spacing: Style.space(8)
 
                 ArcGauge {
-                  Layout.preferredWidth: Style.space(82)
-                  Layout.preferredHeight: Style.space(92)
+                  Layout.preferredWidth: Style.space(66)
+                  Layout.preferredHeight: Style.space(74)
                   value: cpuCard.gaugeVal
                   centerText: cpuCard.gaugeText
                   label: cpuCard.m && cpuCard.m.liveUtil !== null ? "CPU" : "LOAD"
@@ -2896,7 +2972,7 @@ Panel {
                   Sparkline {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: Style.space(32)
+                    Layout.minimumHeight: Style.space(22)
                     values: root.activeHistory.cpu
                     minVal: 0
                     maxVal: 1
@@ -2931,20 +3007,20 @@ Panel {
               readonly property real memVal: m ? m.value : 0
 
               Layout.fillWidth: true
-              Layout.preferredHeight: Style.space(116)
-              radius: Style.space(10)
+              Layout.preferredHeight: Style.space(86)
+              radius: Style.space(9)
               color: memMouse.containsMouse && canMute ? root.cardHover : root.card
               border.width: 1
               border.color: !mMuted && (mState === "warn" || mState === "fail") ? Util.alpha(root.stateColor(mState), 0.62) : root.cardEdge
 
               RowLayout {
                 anchors.fill: parent
-                anchors.margins: Style.space(10)
-                spacing: Style.space(10)
+                anchors.margins: Style.space(6)
+                spacing: Style.space(8)
 
                 ArcGauge {
-                  Layout.preferredWidth: Style.space(82)
-                  Layout.preferredHeight: Style.space(92)
+                  Layout.preferredWidth: Style.space(66)
+                  Layout.preferredHeight: Style.space(74)
                   value: memCard.memVal
                   centerText: Math.round(memCard.memVal * 100) + "%"
                   label: "RAM"
@@ -3021,7 +3097,7 @@ Panel {
                   Sparkline {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: Style.space(32)
+                    Layout.minimumHeight: Style.space(22)
                     values: root.activeHistory.mem
                     minVal: 0
                     maxVal: 1
@@ -3061,16 +3137,16 @@ Panel {
                 : ((sm !== null && !smMuted) || (keyAlert && !keyMuted) ? "warn" : "")
 
               Layout.fillWidth: true
-              Layout.preferredHeight: Style.space(116)
-              radius: Style.space(10)
+              Layout.preferredHeight: Style.space(86)
+              radius: Style.space(9)
               color: root.card
               border.width: 1
               border.color: netCardAlertState !== "" ? Util.alpha(root.stateColor(netCardAlertState), 0.58) : root.cardEdge
 
               ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: Style.space(10)
-                spacing: Style.space(4)
+                anchors.margins: Style.space(6)
+                spacing: Style.space(2)
 
                 RowLayout {
                   Layout.fillWidth: true
@@ -3112,7 +3188,7 @@ Panel {
                 Sparkline {
                   Layout.fillWidth: true
                   Layout.fillHeight: true
-                  Layout.minimumHeight: Style.space(32)
+                  Layout.minimumHeight: Style.space(22)
                   values: root.activeHistory.rx
                   secondaryValues: root.activeHistory.tx
                   autoScale: true
@@ -3258,48 +3334,55 @@ Panel {
           Column {
             id: storageSection
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(4)
             visible: root.activeDevice && root.activeDevice.online && root.activeDevice.supportsMetrics && root.hostInfo && root.diskRows.length > 0
 
             PanelSectionHeader {
+              id: storageHeader
               text: `STORAGE POOLS · ${root.diskRows.length}`
               foreground: root.ink
               fontFamily: root.fontFamily
             }
 
-            // Bounded in-place scroller ONLY if a host has >8 distinct storage pools
+            // Adaptive in-place list: fits all storage pools without scrolling
+            // whenever viewport allows; scrolls cleanly in place on dense hosts.
             Item {
+              id: diskViewport
               width: parent.width
-              height: Math.min(diskFlow.implicitHeight, Style.space(136))
+              height: contentColumn.diskViewportHeight
               clip: true
 
               Flickable {
                 id: diskFlick
                 anchors.fill: parent
                 contentWidth: width
-                contentHeight: diskFlow.implicitHeight
+                contentHeight: diskFlow.implicitHeight + Style.space(3)
                 boundsBehavior: Flickable.StopAtBounds
-                interactive: contentHeight > height
+                interactive: contentHeight > height + 1
 
                 WheelHandler {
                   onWheel: function(event) {
-                    if (diskFlick.contentHeight > diskFlick.height)
-                      root.scrollFlickable(diskFlick, event, Style.space(68))
+                    if (diskFlick.contentHeight > diskFlick.height + 1)
+                      root.scrollFlickable(diskFlick, event, Style.space(58))
+                    else
+                      event.accepted = false
                   }
                 }
 
                 Flow {
                   id: diskFlow
-                  width: diskFlick.width - (diskFlick.contentHeight > diskFlick.height ? Style.space(8) : 0)
-                  spacing: Style.space(6)
-                  readonly property int cols: width >= Style.space(800) ? 4 : (width >= Style.space(520) ? 3 : 2)
+                  width: diskFlick.width - (diskFlick.contentHeight > diskFlick.height + 1 ? Style.space(8) : 0)
+                  spacing: Style.space(5)
+                  readonly property int cols: width >= Style.space(840)
+                    ? (root.diskRows.length > 8 ? 5 : 4)
+                    : (width >= Style.space(520) ? 3 : 2)
 
                   Repeater {
                     model: root.diskRows
 
                     MetricTile {
                       required property var modelData
-                      width: Math.floor((diskFlow.width - Style.space(6) * (diskFlow.cols - 1)) / diskFlow.cols)
+                      width: Math.floor((diskFlow.width - diskFlow.spacing * (diskFlow.cols - 1)) / diskFlow.cols)
                       metric: modelData
                       hostAlias: root.activeHost
                       allowMute: true
@@ -3311,11 +3394,11 @@ Panel {
               Rectangle {
                 visible: diskFlick.contentHeight > diskFlick.height + 1
                 anchors.right: parent.right
-                width: Style.space(3)
+                width: Style.space(4)
                 radius: width / 2
                 y: (diskFlick.contentY / Math.max(1, diskFlick.contentHeight)) * parent.height
-                height: Math.max(Style.space(18), (diskFlick.height / Math.max(1, diskFlick.contentHeight)) * parent.height)
-                color: Util.alpha(root.ink, 0.28)
+                height: Math.max(Style.space(20), (diskFlick.height / Math.max(1, diskFlick.contentHeight)) * parent.height)
+                color: Util.alpha(root.ink, 0.36)
               }
             }
           }
@@ -3396,13 +3479,14 @@ Panel {
           Column {
             id: workloadsSection
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(4)
             visible: root.activeDevice && (root.appContainers.length > 0 || root.virtualMachines.length > 0)
 
             // Header + runtime filter pills
             Item {
+              id: workloadsHeader
               width: parent.width
-              height: Style.space(24)
+              height: Style.space(22)
 
               PanelSectionHeader {
                 anchors.left: parent.left
@@ -3478,46 +3562,40 @@ Panel {
               }
             }
 
-            // Bounded in-place scrollable workload container (Law 17 strict!)
+            // Adaptive in-place workload viewport (always fits cleanly above
+            // the footer so the very last row is always reachable on scroll).
             Item {
               id: workloadViewport
-              readonly property real fixedOverhead: headerBar.height
-                + (errorBanner.visible ? errorBanner.height + Style.space(10) : 0)
-                + monitoredFlow.implicitHeight
-                + statusRibbon.height
-                + (vitalsRow.visible ? vitalsRow.implicitHeight + Style.space(10) : 0)
-                + (storageSection.visible ? storageSection.implicitHeight + Style.space(10) : 0)
-                + Style.space(116)
-              readonly property real budgetHeight: Math.max(Style.space(116), Math.min(Style.space(320), root.availableViewportHeight - fixedOverhead))
-
               width: parent.width
-              height: Math.min(workloadCol.implicitHeight, budgetHeight)
+              height: contentColumn.workloadViewportHeight
               clip: true
 
               Flickable {
                 id: workloadFlick
                 anchors.fill: parent
                 contentWidth: width
-                contentHeight: workloadCol.implicitHeight
+                contentHeight: workloadCol.implicitHeight + Style.space(3)
                 boundsBehavior: Flickable.StopAtBounds
-                interactive: contentHeight > height
+                interactive: contentHeight > height + 1
 
                 WheelHandler {
                   onWheel: function(event) {
-                    if (workloadFlick.contentHeight > workloadFlick.height)
-                      root.scrollFlickable(workloadFlick, event, Style.space(56))
+                    if (workloadFlick.contentHeight > workloadFlick.height + 1)
+                      root.scrollFlickable(workloadFlick, event, Style.space(58))
+                    else
+                      event.accepted = false
                   }
                 }
 
                 Column {
                   id: workloadCol
-                  width: workloadFlick.width - (workloadFlick.contentHeight > workloadFlick.height ? Style.space(8) : 0)
-                  spacing: Style.space(8)
+                  width: workloadFlick.width - (workloadFlick.contentHeight > workloadFlick.height + 1 ? Style.space(8) : 0)
+                  spacing: Style.space(6)
 
                   // Containers section (Docker, Podman, LXC)
                   Column {
                     width: parent.width
-                    spacing: Style.space(5)
+                    spacing: Style.space(4)
                     visible: root.filteredAppContainers.length > 0
 
                     PanelSectionHeader {
@@ -3530,9 +3608,9 @@ Panel {
                     Flow {
                       id: containerFlow
                       width: parent.width
-                      spacing: Style.space(6)
-                      readonly property int columns: width >= Style.space(820)
-                        ? (root.filteredAppContainers.length > 12 ? 4 : 3)
+                      spacing: Style.space(5)
+                      readonly property int columns: width >= Style.space(840)
+                        ? (root.filteredAppContainers.length > 8 ? 5 : (root.filteredAppContainers.length > 6 ? 4 : 3))
                         : (width >= Style.space(540) ? 2 : 1)
 
                       Repeater {
@@ -3540,7 +3618,7 @@ Panel {
 
                         ContainerTile {
                           required property var modelData
-                          width: Math.floor((containerFlow.width - Style.space(6) * (containerFlow.columns - 1)) / containerFlow.columns)
+                          width: Math.floor((containerFlow.width - containerFlow.spacing * (containerFlow.columns - 1)) / containerFlow.columns)
                           container: modelData
                         }
                       }
@@ -3550,7 +3628,7 @@ Panel {
                   // Virtual Machines section (KVM/libvirt, Proxmox VE)
                   Column {
                     width: parent.width
-                    spacing: Style.space(5)
+                    spacing: Style.space(4)
                     visible: root.filteredVirtualMachines.length > 0
 
                     PanelSectionHeader {
@@ -3563,9 +3641,9 @@ Panel {
                     Flow {
                       id: vmFlow
                       width: parent.width
-                      spacing: Style.space(6)
-                      readonly property int columns: width >= Style.space(820)
-                        ? (root.filteredVirtualMachines.length > 12 ? 4 : 3)
+                      spacing: Style.space(5)
+                      readonly property int columns: width >= Style.space(840)
+                        ? (root.filteredVirtualMachines.length > 8 ? 5 : (root.filteredVirtualMachines.length > 6 ? 4 : 3))
                         : (width >= Style.space(540) ? 2 : 1)
 
                       Repeater {
@@ -3573,7 +3651,7 @@ Panel {
 
                         VmTile {
                           required property var modelData
-                          width: Math.floor((vmFlow.width - Style.space(6) * (vmFlow.columns - 1)) / vmFlow.columns)
+                          width: Math.floor((vmFlow.width - vmFlow.spacing * (vmFlow.columns - 1)) / vmFlow.columns)
                           vm: modelData
                         }
                       }
@@ -3585,11 +3663,11 @@ Panel {
               Rectangle {
                 visible: workloadFlick.contentHeight > workloadFlick.height + 1
                 anchors.right: parent.right
-                width: Style.space(3)
+                width: Style.space(4)
                 radius: width / 2
                 y: (workloadFlick.contentY / Math.max(1, workloadFlick.contentHeight)) * parent.height
                 height: Math.max(Style.space(20), (workloadFlick.height / Math.max(1, workloadFlick.contentHeight)) * parent.height)
-                color: Util.alpha(root.ink, 0.28)
+                color: Util.alpha(root.ink, 0.36)
               }
             }
           }
@@ -3671,7 +3749,7 @@ Panel {
           visible: root.activeTab === "fleet"
           width: parent.width
           host: root
-          maxBodyHeight: Math.max(Style.space(260), root.availableViewportHeight - Style.space(132))
+          maxBodyHeight: contentColumn.tabBodyMaxHeight
         }
 
         // ==== TAB 3: TAILSCALE NODE MANAGER ==================================
@@ -3680,7 +3758,7 @@ Panel {
           visible: root.activeTab === "nodes"
           width: parent.width
           host: root
-          maxBodyHeight: Math.max(Style.space(260), root.availableViewportHeight - Style.space(132))
+          maxBodyHeight: contentColumn.tabBodyMaxHeight
         }
 
         // ==== TAB 4: ABOUT & DIAGNOSTICS =====================================
@@ -3693,8 +3771,9 @@ Panel {
 
         // ==== FOOTER BAR: Cadence + Snapshot Timestamp + About Links =========
         Item {
+          id: footerBar
           width: parent.width
-          height: Style.space(18)
+          height: Style.space(16)
 
           Text {
             textFormat: Text.PlainText
@@ -3754,6 +3833,20 @@ Panel {
             }
           }
         }
+        }
+      }
+
+      // Safety-net outer scrollbar (only shown if a tiny screen physically
+      // cannot fit the fixed cockpit chrome; hidden on normal displays).
+      Rectangle {
+        visible: panelFlick.contentHeight > panelFlick.height + 1
+        anchors.right: parent.right
+        width: Style.space(4)
+        radius: width / 2
+        y: (panelFlick.contentY / Math.max(1, panelFlick.contentHeight)) * parent.height
+        height: Math.max(Style.space(24), (panelFlick.height / Math.max(1, panelFlick.contentHeight)) * parent.height)
+        color: Util.alpha(root.ink, 0.36)
+        z: 50
       }
 
       // Floating drag ghost for monitored host chips
@@ -4084,24 +4177,24 @@ Panel {
       var hint = muted ? "Muted · click to unmute" : "Click to mute this alert"
       return base !== "" ? base + "\n" + hint : hint
     }
-    implicitHeight: Style.space(62)
-    radius: Style.space(8)
+    implicitHeight: Style.space(41)
+    radius: Style.space(7)
     color: metricHover.containsMouse ? root.cardHover : root.card
     border.width: 1
     border.color: !muted && (displayState === "warn" || displayState === "fail") && allowMute ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
 
     Column {
       anchors.fill: parent
-      anchors.margins: Style.space(8)
-      spacing: Style.space(4)
+      anchors.margins: Style.space(5)
+      spacing: Style.space(2)
 
       Row {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Style.space(5)
 
         Rectangle {
           anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(8)
+          width: Style.space(7)
           height: width
           radius: width / 2
           color: root.stateColor(metricTile.displayState)
@@ -4109,7 +4202,10 @@ Panel {
 
         Text {
           textFormat: Text.PlainText
-          width: Math.max(Style.space(40), parent.width - metricPercent.implicitWidth - muteAction.implicitWidth - Style.space(24))
+          width: Math.max(Style.space(40), parent.width
+            - (metricPercent.visible ? metricPercent.implicitWidth + Style.space(5) : 0)
+            - (muteAction.visible ? muteAction.implicitWidth + Style.space(5) : 0)
+            - Style.space(14))
           text: root.displayMetricLabel(metricTile.metric)
           color: root.ink
           font.family: root.fontFamily
@@ -4228,8 +4324,8 @@ Panel {
       return base !== "" ? base + "\n" + hint : hint
     }
 
-    implicitHeight: Style.space(52)
-    radius: Style.space(8)
+    implicitHeight: Style.space(40)
+    radius: Style.space(7)
     color: containerMouse.containsMouse ? root.cardHover : root.card
     border.width: 1
     border.color: !muted && (displayState === "warn" || displayState === "fail") ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
@@ -4237,8 +4333,8 @@ Panel {
 
     RowLayout {
       anchors.fill: parent
-      anchors.margins: Style.space(8)
-      spacing: Style.space(7)
+      anchors.margins: Style.space(5)
+      spacing: Style.space(6)
 
       Rectangle {
         Layout.preferredWidth: Style.space(9)
@@ -4342,8 +4438,8 @@ Panel {
       return base !== "" ? base + "\n" + hint : hint
     }
 
-    implicitHeight: Style.space(52)
-    radius: Style.space(8)
+    implicitHeight: Style.space(40)
+    radius: Style.space(7)
     color: vmMouse.containsMouse ? root.cardHover : root.card
     border.width: 1
     border.color: !muted && (displayState === "warn" || displayState === "fail") ? Util.alpha(root.stateColor(displayState), 0.58) : root.cardEdge
@@ -4351,8 +4447,8 @@ Panel {
 
     RowLayout {
       anchors.fill: parent
-      anchors.margins: Style.space(8)
-      spacing: Style.space(7)
+      anchors.margins: Style.space(5)
+      spacing: Style.space(6)
 
       Rectangle {
         Layout.preferredWidth: Style.space(9)

@@ -293,14 +293,16 @@ Item {
         id: nodeFlick
         anchors.fill: parent
         contentWidth: width
-        contentHeight: nodeGrid.implicitHeight
+        contentHeight: nodeGrid.implicitHeight + Style.space(3)
         boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
+        interactive: contentHeight > height + 1
 
         WheelHandler {
           onWheel: function(event) {
-            if (nodeFlick.contentHeight > nodeFlick.height)
+            if (nodeFlick.contentHeight > nodeFlick.height + 1)
               root.host.scrollFlickable(nodeFlick, event, Style.space(58))
+            else
+              event.accepted = false
           }
         }
 
@@ -434,11 +436,11 @@ Item {
       Rectangle {
         visible: nodeFlick.contentHeight > nodeFlick.height + 1
         anchors.right: parent.right
-        width: Style.space(3)
+        width: Style.space(4)
         radius: width / 2
         y: (nodeFlick.contentY / Math.max(1, nodeFlick.contentHeight)) * parent.height
         height: Math.max(Style.space(22), (nodeFlick.height / Math.max(1, nodeFlick.contentHeight)) * parent.height)
-        color: Util.alpha(root.host.ink, 0.28)
+        color: Util.alpha(root.host.ink, 0.36)
       }
     }
   }

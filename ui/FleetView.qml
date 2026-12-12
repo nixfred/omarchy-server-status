@@ -398,14 +398,16 @@ Item {
         id: fleetFlick
         anchors.fill: parent
         contentWidth: width
-        contentHeight: fleetList.implicitHeight
+        contentHeight: fleetList.implicitHeight + Style.space(3)
         boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
+        interactive: contentHeight > height + 1
 
         WheelHandler {
           onWheel: function(event) {
-            if (fleetFlick.contentHeight > fleetFlick.height)
+            if (fleetFlick.contentHeight > fleetFlick.height + 1)
               root.host.scrollFlickable(fleetFlick, event, Style.space(48))
+            else
+              event.accepted = false
           }
         }
 
@@ -737,11 +739,11 @@ Item {
       Rectangle {
         visible: fleetFlick.contentHeight > fleetFlick.height + 1
         anchors.right: parent.right
-        width: Style.space(3)
+        width: Style.space(4)
         radius: width / 2
         y: (fleetFlick.contentY / Math.max(1, fleetFlick.contentHeight)) * parent.height
         height: Math.max(Style.space(22), (fleetFlick.height / Math.max(1, fleetFlick.contentHeight)) * parent.height)
-        color: Util.alpha(root.host.ink, 0.28)
+        color: Util.alpha(root.host.ink, 0.36)
       }
     }
   }
