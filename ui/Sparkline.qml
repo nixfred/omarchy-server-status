@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
+import qs.Ui
 
 // Rolling telemetry sparkline (Canvas).
 //
@@ -22,6 +23,7 @@ Item {
   property color mutedColor: Util.alpha(Commons.Color.popups.text, 0.44)
   property string fontFamily: Style.font.family
   property string emptyLabel: ""
+  property string tooltipText: ""
 
   implicitWidth: Style.space(120)
   implicitHeight: Style.space(28)
@@ -148,5 +150,17 @@ Item {
     color: root.mutedColor
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
+  }
+
+  MouseArea {
+    id: sparkHover
+    anchors.fill: parent
+    hoverEnabled: root.tooltipText !== ""
+    acceptedButtons: Qt.NoButton
+
+    PanelToolTip {
+      visible: sparkHover.containsMouse && root.tooltipText !== ""
+      text: root.tooltipText
+    }
   }
 }

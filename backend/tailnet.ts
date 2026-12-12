@@ -5,6 +5,8 @@ const TAILSCALE_TIMEOUT_MS = 10_000;
 const MAX_TAILSCALE_STDOUT_BYTES = 4_194_304; // 4 MiB
 const MAX_TAILSCALE_STDERR_BYTES = 16_384;
 const MAX_DEVICES = 512;
+const MAX_HEALTH_WARNINGS = 8;
+const MAX_PRIMARY_ROUTES = 16;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -74,8 +76,12 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
   const keyExpiryMs = keyExpiry !== "" ? Date.parse(keyExpiry) : NaN;
   const keyExpired = Boolean(source.Expired)
     || (Number.isFinite(keyExpiryMs) && keyExpiryMs <= Date.now());
+  const rawRoutes = strings(source.PrimaryRoutes)
+    .map((r) => r.trim())
+    .filter((r) => r !== "" && r !== "0.0.0.0/0" && r !== "::/0");
+  const primaryRoutes = [...new Set(rawRoutes)].slice(0, MAX_PRIMARY_ROUTES);
 
-  return {
+  const device: TailnetDevice = {
     id: id || `${dnsName}|${hostName}`,
     name,
     hostName,
@@ -100,6 +106,8 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
     rxBytes: Number.isFinite(rxBytes) && rxBytes > 0 ? rxBytes : 0,
     txBytes: Number.isFinite(txBytes) && txBytes > 0 ? txBytes : 0,
   };
+  if (primaryRoutes.length > 0) device.primaryRoutes = primaryRoutes;
+  return device;
 }
 
 export function parseTailnetStatus(raw: string): TailnetSnapshot {
@@ -124,6 +132,15 @@ export function parseTailnetStatus(raw: string): TailnetSnapshot {
   const cappedDevices = devices.slice(0, MAX_DEVICES);
 
   const version = String(parsed.Version || "");
+  const health = strings(parsed.Health)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .slice(0, MAX_HEALTH_WARNINGS);
+  const clientVersion = record(parsed.ClientVersion);
+  const latestVersion = String(clientVersion.LatestVersion || "").trim();
+  const updateAvailable = clientVersion.RunningLatest === false && latestVersion !== "";
+  const urgentUpdate = Boolean(clientVersion.UrgentSecurityUpdate);
+
   const snapshot: TailnetSnapshot = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
@@ -132,6 +149,12 @@ export function parseTailnetStatus(raw: string): TailnetSnapshot {
     error: "",
   };
   if (version) snapshot.version = version;
+  if (health.length > 0) snapshot.health = health;
+  if (updateAvailable) {
+    snapshot.latestVersion = latestVersion;
+    snapshot.updateAvailable = true;
+    if (urgentUpdate) snapshot.urgentUpdate = true;
+  }
   return snapshot;
 }
 

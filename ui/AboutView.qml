@@ -262,8 +262,23 @@ Item {
         Layout.fillWidth: true
         label: "TAILSCALE DAEMON"
         value: `${root.host.tailnetDevices.length} nodes`
-        hint: root.host.tailnetVersion !== "" ? `${root.host.tailnetBackendState} · v${root.host.tailnetVersion.split("-")[0]}` : root.host.tailnetBackendState
-        tint: root.host.tailnetError === "" ? root.host.stateColor("pass") : root.host.stateColor("fail")
+        hint: {
+          var parts = [root.host.tailnetBackendState]
+          if (root.host.tailnetVersion !== "") parts.push("v" + root.host.tailnetVersion.split("-")[0])
+          if (root.host.tailnetUpdateAvailable && root.host.tailnetLatestVersion !== "") {
+            parts.push((root.host.tailnetUrgentUpdate ? "URGENT " : "update ") + "v" + root.host.tailnetLatestVersion.split("-")[0])
+          }
+          if (root.host.tailnetHealth && root.host.tailnetHealth.length > 0) {
+            var n = root.host.tailnetHealth.length
+            parts.push(n + " health warning" + (n === 1 ? "" : "s"))
+          }
+          return parts.join(" · ")
+        }
+        tint: root.host.tailnetError !== ""
+          ? root.host.stateColor("fail")
+          : ((root.host.tailnetHealth && root.host.tailnetHealth.length > 0) || root.host.tailnetUrgentUpdate
+              ? root.host.stateColor("warn")
+              : root.host.stateColor("pass"))
       }
 
       StatCard {

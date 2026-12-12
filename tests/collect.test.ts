@@ -7,6 +7,7 @@ import {
   parseDiskRows,
   parseHost,
   parseSize,
+  parseStorageHealth,
   splitSections,
 } from "../backend/collect";
 import { deviceKind, parseTailnetStatus } from "../backend/tailnet";
@@ -1198,6 +1199,8 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
     mutedWarningsByHost?: Record<string, string[]>;
     mutedHostAlerts?: string[];
     tailnetError?: string;
+    tailnetHealth?: string[];
+    tailnetUrgentUpdate?: boolean;
     tailnetInitialScanComplete?: boolean;
   }) {
     const fnNames = [
@@ -1206,7 +1209,8 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
       "isHostMuted", "toggleWarningMute", "muteIssues", "containerWarningId",
       "plain", "keyExpiryInfo", "displayHostName", "displayMetricLabel", "displayMetricDetail",
       "displayContainerName", "formatBytes", "formatUptime", "levelFor", "liveCpuUtilization",
-      "sharedMountsOf", "diskShareSuffix", "diskTooltip", "hostRows", "containerState",
+      "sharedMountsOf", "diskShareSuffix", "poolHealthState", "poolHealthForDisk", "psiSummary",
+      "diskTooltip", "hostRows", "containerState",
       "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState", "summaryForSnapshot",
       "filterWorkloads",
     ];
@@ -1224,6 +1228,8 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
       var mutedWarningsByHost = state.mutedWarningsByHost;
       var mutedHostAlerts = state.mutedHostAlerts;
       var tailnetError = state.tailnetError;
+      var tailnetHealth = state.tailnetHealth;
+      var tailnetUrgentUpdate = state.tailnetUrgentUpdate;
       var tailnetInitialScanComplete = state.tailnetInitialScanComplete;
       var alertPolicyRevision = 0;
       var privacyMode = false;
@@ -1262,6 +1268,8 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
       mutedWarningsByHost: init.mutedWarningsByHost || {},
       mutedHostAlerts: init.mutedHostAlerts || [],
       tailnetError: init.tailnetError || "",
+      tailnetHealth: init.tailnetHealth || [],
+      tailnetUrgentUpdate: init.tailnetUrgentUpdate ?? false,
       tailnetInitialScanComplete: init.tailnetInitialScanComplete ?? true,
     });
   }
@@ -1539,5 +1547,209 @@ Swap: 0 0 0
     expect(chip).toContain("readonly property bool tickRunning: root.animationActive && (!root.compact || root.activity > 0.01)");
     expect(gauge).toContain("var capAng = startAng + sweep");
     expect(fleet).toContain("readonly property bool compactCols:");
+  });
+});
+
+describe("v1.1.0 storage health, PSI, reboot, Tailscale health/routes, and UI craft", () => {
+  test("parses ZFS zpool health, btrfs device error sums, Linux PSI, and reboot-required", () => {
+    const raw = `@@HOST@@
+storage-01
+16
+0.80 0.70 0.60 2/300 1
+86400 0
+@@SYS@@
+KERNEL=6.12.14-amd64
+OS=Debian GNU/Linux 13 (trixie)
+PSI_cpu=3.45
+PSI_memory=18.20
+PSI_io=27.84
+REBOOT=1
+@@MEM@@
+Mem: 1000 200 800 0 0 800
+Swap: 0 0 0
+@@DISK@@
+vault zfs /vault 100000 50000 50000
+/dev/sda2 btrfs / 100000 20000 80000
+@@STORAGE_HEALTH@@
+ZFS\tvault\tDEGRADED\t50%
+ZFS\tarchive\tONLINE\t22%
+BTRFS\t/\t2
+BTRFS\t/data\t0
+@@NET@@
+@@END@@
+`;
+    const host = parseHost(splitSections(raw));
+    expect(host?.psi).toEqual({ cpuAvg60: 3.5, memAvg60: 18.2, ioAvg60: 27.8 });
+    expect(host?.rebootRequired).toBe(true);
+    expect(host?.storageHealth).toEqual([
+      { kind: "zfs", name: "vault", health: "DEGRADED", capacityPercent: 50 },
+      { kind: "zfs", name: "archive", health: "ONLINE", capacityPercent: 22 },
+      { kind: "btrfs", name: "/", health: "ERRORS", errors: 2 },
+      { kind: "btrfs", name: "/data", health: "OK", errors: 0 },
+    ]);
+  });
+
+  test("parseStorageHealth deduplicates pools and ignores malformed lines", () => {
+    const pools = parseStorageHealth([
+      "ZFS\tvault\tFAULTED\t-",
+      "ZFS\tvault\tONLINE\t10%",
+      "BTRFS\t/\tnotanumber",
+      "BOGUS\tfoo\tbar",
+    ]);
+    expect(pools).toEqual([{ kind: "zfs", name: "vault", health: "FAULTED" }]);
+  });
+
+  test("parseTailnetStatus extracts Health warnings, ClientVersion updates, and non-default PrimaryRoutes", () => {
+    const snap = parseTailnetStatus(JSON.stringify({
+      BackendState: "Running",
+      Version: "1.104.7",
+      Health: ["Some peers are advertising routes but --accept-routes is false"],
+      ClientVersion: {
+        RunningLatest: false,
+        LatestVersion: "1.106.4",
+        UrgentSecurityUpdate: true,
+      },
+      Self: {
+        ID: "s1", HostName: "workstation", DNSName: "workstation.example.ts.net.", OS: "linux", Online: true,
+      },
+      Peer: {
+        router: {
+          ID: "r1", HostName: "gateway", DNSName: "gateway.example.ts.net.", OS: "linux", Online: true,
+          CurAddr: "198.51.100.5:41641",
+          PrimaryRoutes: ["10.0.0.0/24", "0.0.0.0/0", "::/0", "192.168.10.0/24", "10.0.0.0/24"],
+        },
+      },
+    }));
+    expect(snap.health).toEqual(["Some peers are advertising routes but --accept-routes is false"]);
+    expect(snap.updateAvailable).toBe(true);
+    expect(snap.latestVersion).toBe("1.106.4");
+    expect(snap.urgentUpdate).toBe(true);
+    expect(snap.devices.find((d) => d.id === "r1")?.primaryRoutes).toEqual(["10.0.0.0/24", "192.168.10.0/24"]);
+    expect(snap.devices.find((d) => d.id === "s1")?.primaryRoutes).toBeUndefined();
+  });
+
+  test("REMOTE_SCRIPT collects PSI, reboot-required, ZFS zpool health, and deduplicated btrfs device stats", () => {
+    expect(REMOTE_SCRIPT).toContain("/proc/pressure/$p");
+    expect(REMOTE_SCRIPT).toContain("/run/reboot-required");
+    expect(REMOTE_SCRIPT).toContain("@@STORAGE_HEALTH@@");
+    expect(REMOTE_SCRIPT).toContain("zpool list -H -o name,health,cap");
+    expect(REMOTE_SCRIPT).toContain("btrfs device stats");
+  });
+
+  test("every v1.1.0 alert (ZFS/btrfs health, PSI, reboot, Tailscale health & urgent update) is muteable to all-green", () => {
+    const panel = readFileSync(new URL("../Panel.qml", import.meta.url), "utf8");
+    const fn = (name: string) =>
+      panel.match(new RegExp(`function ${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n  \\}`))?.[0] || "";
+    const fnNames = [
+      "isIpAddress", "normalizedHost", "deviceAliases", "deviceMatchesHost", "deviceForTarget",
+      "warningIds", "isWarningMuted", "isPatternMuted", "matchesMutePattern", "legacyWarningId",
+      "isHostMuted", "toggleWarningMute", "muteIssues", "containerWarningId",
+      "plain", "keyExpiryInfo", "displayHostName", "displayMetricLabel", "displayMetricDetail",
+      "displayContainerName", "formatBytes", "formatUptime", "levelFor", "liveCpuUtilization",
+      "sharedMountsOf", "diskShareSuffix", "poolHealthState", "poolHealthForDisk", "psiSummary",
+      "diskTooltip", "hostRows", "containerState",
+      "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState",
+    ];
+    const src = fnNames.map(fn).join("\n");
+    const h = new Function(
+      "state",
+      `
+      var hostList = state.hostList;
+      var tailnetDevices = state.tailnetDevices;
+      var snapshotsByHost = state.snapshotsByHost;
+      var hostFetchFailedByHost = {};
+      var mutedWarningsByHost = {};
+      var mutedHostAlerts = [];
+      var tailnetError = "";
+      var tailnetHealth = state.tailnetHealth;
+      var tailnetUrgentUpdate = state.tailnetUrgentUpdate;
+      var tailnetInitialScanComplete = true;
+      var alertPolicyRevision = 0;
+      var privacyMode = false;
+      var containers = [];
+      function writeSelection() {}
+      ${src}
+      return {
+        fleetActiveIssues,
+        muteIssues,
+        worstState,
+        toggleWarningMute,
+      };
+      `,
+    )({
+      hostList: ["nas-a", "laptop-b"],
+      tailnetDevices: [
+        { id: "1", name: "nas-a", hostName: "nas-a", dnsName: "nas-a.example.ts.net", sshHost: "nas-a", ips: ["100.64.0.1"], os: "linux", kind: "Linux server", online: true, supportsMetrics: true },
+        { id: "2", name: "laptop-b", hostName: "laptop-b", dnsName: "laptop-b.example.ts.net", sshHost: "laptop-b", ips: ["100.64.0.2"], os: "linux", kind: "Linux host", online: true, supportsMetrics: true },
+      ],
+      snapshotsByHost: {
+        "nas-a": {
+          schemaVersion: 1, error: "", containers: [],
+          host: {
+            hostname: "nas-a", cpuCount: 8, load1: 0.2, load5: 0.2, load15: 0.2, uptimeSeconds: 9999,
+            memTotalBytes: 10000, memAvailableBytes: 8000, swapUsedBytes: 0, netRxBytes: 0, netTxBytes: 0,
+            disks: [{ mount: "/vault", source: "vault", fstype: "zfs", totalBytes: 10000, usedBytes: 2000, sharedMounts: [] }],
+            storageHealth: [
+              { kind: "zfs", name: "vault", health: "FAULTED", capacityPercent: 20 },
+              { kind: "zfs", name: "cleanpool", health: "ONLINE", capacityPercent: 10 },
+            ],
+            psi: { cpuAvg60: 2.0, memAvg60: 1.0, ioAvg60: 30.0 },
+            rebootRequired: true,
+          },
+        },
+        "laptop-b": {
+          schemaVersion: 1, error: "", containers: [],
+          host: {
+            hostname: "laptop-b", cpuCount: 8, load1: 0.2, load5: 0.2, load15: 0.2, uptimeSeconds: 9999,
+            memTotalBytes: 10000, memAvailableBytes: 8000, swapUsedBytes: 0, netRxBytes: 0, netTxBytes: 0,
+            disks: [{ mount: "/", source: "/dev/sda2", fstype: "btrfs", totalBytes: 10000, usedBytes: 2000, sharedMounts: [] }],
+            storageHealth: [{ kind: "btrfs", name: "/", health: "ERRORS", errors: 2 }],
+            psi: { cpuAvg60: 0.5, memAvg60: 0.0, ioAvg60: 0.1 },
+          },
+        },
+      },
+      tailnetHealth: ["Some peers are advertising routes"],
+      tailnetUrgentUpdate: true,
+    });
+
+    expect(h.worstState()).toBe("fail");
+    const issues = h.fleetActiveIssues();
+    expect(issues.map((i: { host: string; id: string }) => `${i.host}:${i.id}`).sort()).toEqual([
+      "__tailnet__:tailnet-health",
+      "__tailnet__:tailscale-update",
+      "laptop-b:pool-btrfs-/",
+      "nas-a:pool-zfs-vault",
+      "nas-a:psi-pressure",
+      "nas-a:reboot-required",
+    ]);
+
+    h.muteIssues(issues);
+    expect(h.fleetActiveIssues()).toEqual([]);
+    expect(h.worstState()).toBe("pass");
+
+    // Unmuting tailnet-health flips worstState back to warn immediately
+    h.toggleWarningMute("__tailnet__", "tailnet-health");
+    expect(h.worstState()).toBe("warn");
+  });
+
+  test("QML wires 1-9 host chip index hints, Sparkline hover tooltips, FleetView clickable issue mutes, and v1.1.0 privacy masks", () => {
+    const panel = readFileSync(new URL("../Panel.qml", import.meta.url), "utf8");
+    const spark = readFileSync(new URL("../ui/Sparkline.qml", import.meta.url), "utf8");
+    const fleet = readFileSync(new URL("../ui/FleetView.qml", import.meta.url), "utf8");
+    const about = readFileSync(new URL("../ui/AboutView.qml", import.meta.url), "utf8");
+
+    expect(panel).toContain('if (privacyMode && id.indexOf("pool-") === 0) return "Storage pool"');
+    expect(panel).toContain('if (id === "tailscale-routes")');
+    expect(panel).toContain('if (id.indexOf("pool-") === 0) return "Storage pool health alert"');
+    expect(panel).toContain("visible: parent.parent.index < 9");
+    expect(panel).toContain("id: rebootPill");
+    expect(panel).toContain("id: psiPill");
+    expect(panel).toContain("function sparklineTooltip(");
+    expect(spark).toContain("property string tooltipText:");
+    expect(spark).toContain("id: sparkHover");
+    expect(fleet).toContain("id: issueSubMouse");
+    expect(fleet).toContain("root.host.toggleWarningMute(rowCard.target, rowCard.issues[0].id)");
+    expect(about).toContain("tailnetUpdateAvailable");
+    expect(about).toContain("tailnetHealth");
   });
 });

@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.0.6"
+  readonly property string pluginVersion: "1.1.0"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -65,6 +65,10 @@ Panel {
   property string tailnetError: ""
   property string tailnetBackendState: "Unknown"
   property string tailnetVersion: ""
+  property var tailnetHealth: []
+  property string tailnetLatestVersion: ""
+  property bool tailnetUpdateAvailable: false
+  property bool tailnetUrgentUpdate: false
   property var tailnetDevices: []
   property bool selectionReady: false
   property var selectedHosts: []
@@ -203,12 +207,15 @@ Panel {
 
   readonly property var currentHostRows: hostRows(hostInfo, previousByHost[activeHost], elapsedSince(activeHost))
   readonly property var diskRows: currentHostRows.filter(function(row) {
-    return String(row && row.id || "").indexOf("disk-") === 0
+    var id = String(row && row.id || "")
+    return id.indexOf("disk-") === 0 || id.indexOf("pool-") === 0
   })
   readonly property var cpuMetric: findRow(currentHostRows, "cpu")
   readonly property var memMetric: findRow(currentHostRows, "mem")
   readonly property var netMetric: findRow(currentHostRows, "net")
   readonly property var systemdMetric: findRow(currentHostRows, "systemd-failed")
+  readonly property var rebootMetric: findRow(currentHostRows, "reboot-required")
+  readonly property var psiMetric: findRow(currentHostRows, "psi-pressure")
 
   readonly property var fleetSummary: {
     var _rev = alertPolicyRevision
@@ -237,6 +244,8 @@ Panel {
     var _devs = monitoredDevices
     var _failed = hostFetchFailedByHost
     var _tErr = tailnetError
+    var _tHealth = tailnetHealth
+    var _tUrgent = tailnetUrgentUpdate
     var _tDone = tailnetInitialScanComplete
     if (!startupSweepComplete) return []
     return fleetActiveIssues()
@@ -248,6 +257,8 @@ Panel {
     var _devs = monitoredDevices
     var _failed = hostFetchFailedByHost
     var _tErr = tailnetError
+    var _tHealth = tailnetHealth
+    var _tUrgent = tailnetUrgentUpdate
     var _tDone = tailnetInitialScanComplete
     if (!startupSweepComplete) return "pass"
     var state = worstState()
@@ -804,10 +815,12 @@ Panel {
 
   function displayMetricLabel(metric) {
     var label = String(metric && metric.label || "")
-    if (privacyMode && String(metric && metric.id || "").indexOf("disk-") === 0) {
+    var id = String(metric && metric.id || "")
+    if (privacyMode && id.indexOf("disk-") === 0) {
       var grouped = label.match(/ \+\d+$/)
       return "Disk volume" + (grouped ? grouped[0] : "")
     }
+    if (privacyMode && id.indexOf("pool-") === 0) return "Storage pool"
     return label
   }
 
@@ -820,6 +833,10 @@ Panel {
     if (id === "magic-dns") return "host.tailnet.example"
     if (id === "saved-target") return displayDns(activeHost, detail, activeDevice)
     if (id === "tailscale-tags") return "Private tags"
+    if (id === "tailscale-routes") {
+      var count = detail !== "" ? detail.split(", ").length : 0
+      return count + " subnet route" + (count === 1 ? "" : "s")
+    }
     if (id === "systemd-failed") return detail.split(" · ")[0]
     return detail
   }
@@ -1028,25 +1045,129 @@ Panel {
     return sharedMountsOf(disk).length > 0 && fstype !== "" ? " · " + fstype : ""
   }
 
-  // Full membership lives in the hover tooltip, where there is room for it.
-  function diskTooltip(disk) {
+  function poolHealthState(pool) {
+    if (!pool) return "pass"
+    if (pool.kind === "zfs") {
+      var h = String(pool.health || "").toUpperCase()
+      if (h === "ONLINE") return "pass"
+      if (h === "DEGRADED") return "warn"
+      return "fail"
+    }
+    if (pool.kind === "btrfs") {
+      return Number(pool.errors || 0) > 0 ? "warn" : "pass"
+    }
+    return "pass"
+  }
+
+  function poolHealthForDisk(disk, pools) {
+    if (!disk || !(pools instanceof Array) || pools.length === 0) return null
+    var fs = String(disk.fstype || "").toLowerCase()
     var shared = sharedMountsOf(disk)
-    if (shared.length < 1) return ""
+    for (var i = 0; i < pools.length; i += 1) {
+      var p = pools[i]
+      if (!p) continue
+      if (fs === "zfs" && p.kind === "zfs") {
+        var rootPool = String(disk.source || "").split("/")[0]
+        if (rootPool !== "" && rootPool === p.name) return p
+      } else if (fs === "btrfs" && p.kind === "btrfs") {
+        if (disk.mount === p.name || shared.indexOf(p.name) >= 0) return p
+      }
+    }
+    return null
+  }
+
+  function psiSummary(psi) {
+    if (!psi || typeof psi !== "object") return { state: "pass", detail: "", tooltip: "" }
+    var c = typeof psi.cpuAvg60 === "number" && isFinite(psi.cpuAvg60) ? psi.cpuAvg60 : null
+    var m = typeof psi.memAvg60 === "number" && isFinite(psi.memAvg60) ? psi.memAvg60 : null
+    var io = typeof psi.ioAvg60 === "number" && isFinite(psi.ioAvg60) ? psi.ioAvg60 : null
+    if (c === null && m === null && io === null) return { state: "pass", detail: "", tooltip: "" }
+    var parts = []
+    if (c !== null) parts.push("cpu " + c.toFixed(1) + "%")
+    if (m !== null) parts.push("mem " + m.toFixed(1) + "%")
+    if (io !== null) parts.push("io " + io.toFixed(1) + "%")
+    var state = "pass"
+    if ((io !== null && io >= 60) || (m !== null && m >= 40) || (c !== null && c >= 80)) state = "fail"
+    else if ((io !== null && io >= 25) || (m !== null && m >= 15) || (c !== null && c >= 40)) state = "warn"
+    var detail = parts.join(" · ")
+    return {
+      state: state,
+      detail: detail,
+      tooltip: "Linux PSI 60s stall (" + detail + ")"
+    }
+  }
+
+  function routesSummary(device) {
+    if (!device || !(device.primaryRoutes instanceof Array) || device.primaryRoutes.length === 0) return ""
+    var n = device.primaryRoutes.length
+    return n + (n === 1 ? " route" : " routes")
+  }
+
+  function routesTooltip(device) {
+    if (!device || !(device.primaryRoutes instanceof Array) || device.primaryRoutes.length === 0) return ""
+    if (privacyMode) return "Advertised subnet routes: " + routesSummary(device) + " (masked)"
+    return "Advertised subnet routes:\n" + device.primaryRoutes.map(plain).join("\n")
+  }
+
+  function sparklineTooltip(kind, primary, secondary, psi) {
+    var a = primary instanceof Array ? primary : []
+    var b = secondary instanceof Array ? secondary : []
+    var lines = []
+    if (kind === "net") {
+      if (a.length > 0 || b.length > 0) {
+        var rxLast = a.length > 0 ? Number(a[a.length - 1]) || 0 : 0
+        var txLast = b.length > 0 ? Number(b[b.length - 1]) || 0 : 0
+        var rxPeak = 0
+        var txPeak = 0
+        for (var i = 0; i < a.length; i += 1) if (Number(a[i]) > rxPeak) rxPeak = Number(a[i])
+        for (var j = 0; j < b.length; j += 1) if (Number(b[j]) > txPeak) txPeak = Number(b[j])
+        var n = Math.max(a.length, b.length)
+        lines.push("Network history (" + n + " sample" + (n === 1 ? "" : "s") + ")")
+        lines.push("Latest: ↓ " + formatBytes(rxLast) + "/s · ↑ " + formatBytes(txLast) + "/s")
+        lines.push("Peak: ↓ " + formatBytes(rxPeak) + "/s · ↑ " + formatBytes(txPeak) + "/s")
+      }
+      return lines.join("\n")
+    }
+    var title = kind === "mem" ? "Memory" : "CPU"
+    if (a.length > 0) {
+      var latest = Number(a[a.length - 1]) || 0
+      var peak = 0
+      for (var k = 0; k < a.length; k += 1) if (Number(a[k]) > peak) peak = Number(a[k])
+      lines.push(title + " history (" + a.length + " sample" + (a.length === 1 ? "" : "s") + ")")
+      lines.push("Latest: " + Math.round(latest * 100) + "% · Peak: " + Math.round(peak * 100) + "%")
+    }
+    var pInfo = psiSummary(psi)
+    if (pInfo.detail !== "") lines.push(pInfo.tooltip)
+    return lines.join("\n")
+  }
+
+  // Full membership lives in the hover tooltip, where there is room for it.
+  function diskTooltip(disk, pools) {
+    var shared = sharedMountsOf(disk)
+    var pool = poolHealthForDisk(disk, pools)
+    var poolLine = ""
+    if (pool) {
+      if (pool.kind === "zfs") poolLine = "ZFS pool " + plain(pool.name) + ": " + plain(pool.health)
+      else if (pool.kind === "btrfs") poolLine = "btrfs device errors: " + Number(pool.errors || 0)
+    }
+    if (shared.length < 1) return poolLine
     var fstype = String(disk && disk.fstype || "")
     var mounts = [String(disk.mount)].concat(shared)
     // Mount paths and the filesystem type come from the remote host and land in
     // PanelToolTip, a shell-owned component this plugin cannot pin to
     // PlainText. Sanitize each entry separately: plain() strips C0 controls,
     // newline included, so cleaning the joined string would flatten the list.
-    return (fstype !== "" ? plain(fstype) + " · " : "") + mounts.length
+    var body = (fstype !== "" ? plain(fstype) + " · " : "") + mounts.length
       + " volumes on one filesystem\n" + mounts.map(plain).join("\n")
+    return poolLine !== "" ? (body + "\n" + poolLine) : body
   }
 
   function displayMetricTooltip(metric) {
     var text = String(metric && metric.tooltip || "")
     if (text === "" || !privacyMode) return text
-    // Mount paths and systemd unit names reveal real host details. Keep summary line only.
+    // Mount paths, pool names, and systemd unit names reveal real host details.
     var id = String(metric && metric.id || "")
+    if (id.indexOf("pool-") === 0) return "Storage pool health alert"
     return (id.indexOf("disk-") === 0 || id === "systemd-failed")
       ? text.split("\n")[0] : text
   }
@@ -1080,6 +1201,7 @@ Panel {
       value: memFrac
     })
     var disks = info.disks instanceof Array ? info.disks : []
+    var pools = info.storageHealth instanceof Array ? info.storageHealth : []
     for (var index = 0; index < disks.length; index += 1) {
       var disk = disks[index]
       var frac = disk.totalBytes > 0 ? disk.usedBytes / disk.totalBytes : 0
@@ -1090,8 +1212,27 @@ Panel {
         state: levelFor(frac, 0.7, 0.8),
         detail: formatBytes(disk.usedBytes) + " / " + formatBytes(disk.totalBytes) + diskShareSuffix(disk),
         value: frac,
-        tooltip: diskTooltip(disk)
+        tooltip: diskTooltip(disk, pools)
       })
+    }
+    for (var pi = 0; pi < pools.length; pi += 1) {
+      var pool = pools[pi]
+      var pState = poolHealthState(pool)
+      if (pState === "warn" || pState === "fail") {
+        var pDetail = pool.kind === "zfs"
+          ? String(pool.health || "DEGRADED") + (typeof pool.capacityPercent === "number" ? " · " + pool.capacityPercent + "% cap" : "")
+          : (Number(pool.errors || 0) + " device error" + (Number(pool.errors || 0) === 1 ? "" : "s"))
+        rows.push({
+          id: "pool-" + pool.kind + "-" + pool.name,
+          label: (pool.kind === "zfs" ? "ZFS " : "btrfs ") + pool.name,
+          state: pState,
+          detail: pDetail,
+          value: 0,
+          tooltip: pool.kind === "zfs"
+            ? "ZFS pool " + plain(pool.name) + " is " + plain(pool.health) + "\nRun zpool status on host to inspect."
+            : "btrfs " + plain(pool.name) + " reports " + Number(pool.errors || 0) + " device errors\nRun btrfs device stats on host to inspect."
+        })
+      }
     }
     var netDetail = "rx " + formatBytes(info.netRxBytes) + " · tx " + formatBytes(info.netTxBytes) + " total"
     var rxRate = -1
@@ -1122,6 +1263,27 @@ Panel {
         detail: count + " failed unit" + (count === 1 ? "" : "s") + " · " + info.failedUnits[0],
         value: 0,
         tooltip: count + " failed systemd unit" + (count === 1 ? "" : "s") + "\n" + info.failedUnits.map(plain).join("\n")
+      })
+    }
+    var psiInfo = psiSummary(info.psi)
+    if (psiInfo.state === "warn" || psiInfo.state === "fail") {
+      rows.push({
+        id: "psi-pressure",
+        label: "PSI pressure",
+        state: psiInfo.state,
+        detail: psiInfo.detail,
+        value: 0,
+        tooltip: psiInfo.tooltip
+      })
+    }
+    if (info.rebootRequired === true) {
+      rows.push({
+        id: "reboot-required",
+        label: "Reboot required",
+        state: "warn",
+        detail: "Pending system reboot",
+        value: 0,
+        tooltip: "/run/reboot-required is present on this host."
       })
     }
     return rows
@@ -1161,6 +1323,8 @@ Panel {
     if (expiry.text !== "") {
       rows.push({ id: "tailscale-key-expiry", label: "Node key", state: expiry.state, detail: expiry.text, value: 0 })
     }
+    if (device.primaryRoutes instanceof Array && device.primaryRoutes.length > 0)
+      rows.push({ id: "tailscale-routes", label: "Subnet routes", state: "pass", detail: device.primaryRoutes.join(", "), value: 0 })
     if (device.tags instanceof Array && device.tags.length > 0)
       rows.push({ id: "tailscale-tags", label: "Tags", state: "pass", detail: device.tags.join(", "), value: 0 })
     return rows
@@ -1414,6 +1578,20 @@ Panel {
     if (tailnetError !== "" && !isWarningMuted("__tailnet__", "tailnet-error")) {
       all.push({ host: "__tailnet__", id: "tailnet-error", state: "fail", label: "Tailscale error" })
     }
+    if (tailnetHealth instanceof Array && tailnetHealth.length > 0 && !isWarningMuted("__tailnet__", "tailnet-health")) {
+      var hCount = tailnetHealth.length
+      all.push({
+        host: "__tailnet__",
+        id: "tailnet-health",
+        state: "warn",
+        label: hCount === 1
+          ? (privacyMode ? "Tailscale health warning" : plain(tailnetHealth[0]))
+          : ("Tailscale health (" + hCount + ")")
+      })
+    }
+    if (tailnetUrgentUpdate === true && !isWarningMuted("__tailnet__", "tailscale-update")) {
+      all.push({ host: "__tailnet__", id: "tailscale-update", state: "warn", label: "Tailscale urgent update" })
+    }
     for (var i = 0; i < hostList.length; i += 1) {
       var hostIssues = activeIssuesFor(hostList[i])
       for (var j = 0; j < hostIssues.length; j += 1) all.push(hostIssues[j])
@@ -1530,6 +1708,12 @@ Panel {
       var state = summaryFor(targets[index])
       var current = order.indexOf(state)
       if (current >= 0 && current < rank) { rank = current; worst = order[current] }
+    }
+    var hasTailnetWarn = (tailnetHealth instanceof Array && tailnetHealth.length > 0 && !isWarningMuted("__tailnet__", "tailnet-health"))
+      || (tailnetUrgentUpdate === true && !isWarningMuted("__tailnet__", "tailscale-update"))
+    if (hasTailnetWarn) {
+      var warnRank = order.indexOf("warn")
+      if (!sawAny || warnRank < rank) { rank = warnRank; worst = "warn"; sawAny = true }
     }
     return sawAny ? worst : "unknown"
   }
@@ -1663,6 +1847,10 @@ Panel {
         throw new Error("Unsupported tailnet snapshot")
       tailnetBackendState = String(parsed.backendState || "Unknown")
       tailnetVersion = String(parsed.version || "")
+      tailnetHealth = parsed.health instanceof Array ? parsed.health : []
+      tailnetLatestVersion = String(parsed.latestVersion || "")
+      tailnetUpdateAvailable = parsed.updateAvailable === true
+      tailnetUrgentUpdate = parsed.urgentUpdate === true
       tailnetError = String(parsed.error || "")
       tailnetDevices = parsed.devices
       lastTailnetScanAtMs = Date.now()
@@ -2501,7 +2689,7 @@ Panel {
           strength: 0.14
         }
 
-        // ==== ERROR BANNER (visible on any tab when error active) ============
+        // ==== ERROR / TAILSCALE HEALTH BANNER (visible on any tab when active) ====
         Rectangle {
           id: errorBanner
           readonly property string hostErr: root.lastError !== ""
@@ -2509,23 +2697,43 @@ Panel {
             : (root.activeHost !== "" && root.hostFetchFailedByHost[root.activeHost] === true
                 ? "SSH telemetry collection failed for this host."
                 : "")
+          readonly property bool tailnetHealthMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted("__tailnet__", "tailnet-health")
+          readonly property bool tailnetUpdateMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted("__tailnet__", "tailscale-update")
+          readonly property bool showTailnetHealth: root.selectionSaveError === "" && root.tailnetError === "" && hostErr === ""
+            && root.tailnetHealth instanceof Array && root.tailnetHealth.length > 0 && !tailnetHealthMuted
+          readonly property bool showTailnetUpdate: root.selectionSaveError === "" && root.tailnetError === "" && hostErr === ""
+            && !showTailnetHealth && root.tailnetUrgentUpdate === true && !tailnetUpdateMuted
           readonly property string rawErr: root.selectionSaveError !== ""
             ? root.selectionSaveError
-            : (root.tailnetError !== "" ? root.tailnetError : hostErr)
-          readonly property string errMsg: root.displayError(rawErr)
+            : (root.tailnetError !== ""
+                ? root.tailnetError
+                : (hostErr !== ""
+                    ? hostErr
+                    : (showTailnetHealth
+                        ? (root.privacyMode
+                            ? ("Tailscale daemon health warning (" + root.tailnetHealth.length + ")")
+                            : ("Tailscale: " + root.tailnetHealth.join(" · ")))
+                        : (showTailnetUpdate
+                            ? ("Tailscale urgent security update available: v" + root.tailnetLatestVersion.split("-")[0])
+                            : ""))))
+          readonly property string errMsg: (showTailnetHealth || showTailnetUpdate) ? root.plain(rawErr) : root.displayError(rawErr)
           readonly property bool isTailnetErr: root.selectionSaveError === "" && root.tailnetError !== ""
           readonly property bool isHostSshErr: root.selectionSaveError === "" && root.tailnetError === "" && !root.runtimeMissing && root.activeHost !== "" && hostErr !== ""
-          readonly property string muteTargetHost: isTailnetErr ? "__tailnet__" : root.activeHost
-          readonly property string muteWarningId: isTailnetErr ? "tailnet-error" : "ssh-error"
-          readonly property bool canMuteErr: isTailnetErr || isHostSshErr
+          readonly property bool isWarnBanner: showTailnetHealth || showTailnetUpdate
+          readonly property string muteTargetHost: (isTailnetErr || isWarnBanner) ? "__tailnet__" : root.activeHost
+          readonly property string muteWarningId: isTailnetErr
+            ? "tailnet-error"
+            : (showTailnetHealth ? "tailnet-health" : (showTailnetUpdate ? "tailscale-update" : "ssh-error"))
+          readonly property bool canMuteErr: isTailnetErr || isHostSshErr || isWarnBanner
           readonly property bool errMuted: canMuteErr && root.alertPolicyRevision >= 0 && root.isWarningMuted(muteTargetHost, muteWarningId)
+          readonly property color bannerTint: isWarnBanner ? root.stateColor("warn") : root.urgent
           visible: errMsg !== ""
           width: parent.width
           height: Math.max(Style.space(32), errRow.implicitHeight + Style.space(12))
           radius: Style.space(7)
-          color: Util.alpha(root.urgent, errMuted ? 0.08 : 0.14)
+          color: Util.alpha(bannerTint, errMuted ? 0.08 : 0.14)
           border.width: 1
-          border.color: errMuted ? root.cardEdge : Util.alpha(root.urgent, 0.50)
+          border.color: errMuted ? root.cardEdge : Util.alpha(bannerTint, 0.50)
 
           RowLayout {
             id: errRow
@@ -2541,7 +2749,7 @@ Panel {
               textFormat: Text.PlainText
               Layout.fillWidth: true
               text: errorBanner.errMsg
-              color: errorBanner.errMuted ? root.inkDim : root.urgent
+              color: errorBanner.errMuted ? root.inkDim : errorBanner.bannerTint
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.WordWrap
@@ -2553,17 +2761,17 @@ Panel {
               Layout.preferredHeight: Style.space(22)
               radius: Style.space(5)
               color: errMuteMouse.containsMouse
-                ? Util.alpha(errorBanner.errMuted ? root.ink : root.urgent, 0.22)
-                : Util.alpha(errorBanner.errMuted ? root.ink : root.urgent, 0.12)
+                ? Util.alpha(errorBanner.errMuted ? root.ink : errorBanner.bannerTint, 0.22)
+                : Util.alpha(errorBanner.errMuted ? root.ink : errorBanner.bannerTint, 0.12)
               border.width: 1
-              border.color: errorBanner.errMuted ? root.cardEdge : Util.alpha(root.urgent, 0.55)
+              border.color: errorBanner.errMuted ? root.cardEdge : Util.alpha(errorBanner.bannerTint, 0.55)
 
               Text {
                 id: errMuteTxt
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
                 text: errorBanner.errMuted ? "MUTED" : "MUTE"
-                color: errorBanner.errMuted ? root.inkMuted : root.urgent
+                color: errorBanner.errMuted ? root.inkMuted : errorBanner.bannerTint
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -2611,6 +2819,7 @@ Panel {
 
               Rectangle {
                 required property var modelData
+                required property int index
                 readonly property string target: root.configuredTarget(modelData)
                 readonly property bool active: target === root.activeHost
                 readonly property string chipState: root.hostIndicatorState(target)
@@ -2635,6 +2844,17 @@ Panel {
                   id: monitoredChipContent
                   anchors.centerIn: parent
                   spacing: Style.space(5)
+
+                  Text {
+                    visible: parent.parent.index < 9
+                    textFormat: Text.PlainText
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: String(parent.parent.index + 1)
+                    color: parent.parent.active ? Commons.Color.accent : root.inkMuted
+                    font.family: root.fontFamily
+                    font.pixelSize: Math.max(8, Style.font.caption - 1)
+                    font.bold: parent.parent.active
+                  }
 
                   Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
@@ -2815,12 +3035,14 @@ Panel {
               }
 
               InfoField {
-                Layout.preferredWidth: Style.space(138)
+                readonly property string routesHint: root.routesSummary(root.activeDevice)
+                Layout.preferredWidth: Style.space(148)
                 label: root.snapshot && root.snapshot.rttMs ? `LINK · ${root.snapshot.rttMs} ms` : "TAILSCALE LINK"
-                value: root.linkLabel(root.activeDevice)
+                value: root.linkLabel(root.activeDevice) + (routesHint !== "" ? ` · ${routesHint}` : "")
                 valueColor: root.activeDevice && root.activeDevice.online
                   ? (root.activeDevice.connectionType === "relay" ? root.stateColor("warn") : root.stateColor("pass"))
                   : root.inkDim
+                tooltipText: root.routesTooltip(root.activeDevice)
               }
 
               InfoField {
@@ -2997,8 +3219,14 @@ Panel {
                 onClicked: root.toggleWarningMute(root.activeHost, "cpu")
 
                 PanelToolTip {
-                  visible: cpuMouse.containsMouse && cpuCard.canMute
-                  text: cpuCard.mMuted ? "CPU alert muted · click to unmute" : "Click to mute CPU alert for this host"
+                  readonly property string sparkTip: root.sparklineTooltip("cpu", root.activeHistory.cpu, null, root.hostInfo ? root.hostInfo.psi : null)
+                  visible: cpuMouse.containsMouse && (cpuCard.canMute || sparkTip !== "")
+                  text: {
+                    var parts = []
+                    if (sparkTip !== "") parts.push(sparkTip)
+                    if (cpuCard.canMute) parts.push(cpuCard.mMuted ? "CPU alert muted · click to unmute" : "Click to mute CPU alert for this host")
+                    return parts.join("\n")
+                  }
                 }
               }
             }
@@ -3122,8 +3350,14 @@ Panel {
                 onClicked: root.toggleWarningMute(root.activeHost, "mem")
 
                 PanelToolTip {
-                  visible: memMouse.containsMouse && memCard.canMute
-                  text: memCard.mMuted ? "Memory alert muted · click to unmute" : "Click to mute memory alert for this host"
+                  readonly property string sparkTip: root.sparklineTooltip("mem", root.activeHistory.mem, null, root.hostInfo ? root.hostInfo.psi : null)
+                  visible: memMouse.containsMouse && (memCard.canMute || sparkTip !== "")
+                  text: {
+                    var parts = []
+                    if (sparkTip !== "") parts.push(sparkTip)
+                    if (memCard.canMute) parts.push(memCard.mMuted ? "Memory alert muted · click to unmute" : "Click to mute memory alert for this host")
+                    return parts.join("\n")
+                  }
                 }
               }
             }
@@ -3138,9 +3372,15 @@ Panel {
               readonly property bool keyAlert: keyExp.state === "warn" || keyExp.state === "fail"
               readonly property bool keyMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "tailscale-key-expiry")
               readonly property bool showKeyPill: keyAlert || keyMuted
-              readonly property string netCardAlertState: (keyAlert && !keyMuted && keyExp.state === "fail")
+              readonly property var rm: root.rebootMetric
+              readonly property bool rmMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "reboot-required")
+              readonly property bool showRebootPill: rm !== null || rmMuted
+              readonly property var pm: root.psiMetric
+              readonly property bool pmMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted(root.activeHost, "psi-pressure")
+              readonly property bool showPsiPill: pm !== null || pmMuted
+              readonly property string netCardAlertState: ((keyAlert && !keyMuted && keyExp.state === "fail") || (pm !== null && !pmMuted && pm.state === "fail"))
                 ? "fail"
-                : ((sm !== null && !smMuted) || (keyAlert && !keyMuted) ? "warn" : "")
+                : ((sm !== null && !smMuted) || (keyAlert && !keyMuted) || (rm !== null && !rmMuted) || (pm !== null && !pmMuted) ? "warn" : "")
 
               Layout.fillWidth: true
               Layout.preferredHeight: Style.space(86)
@@ -3199,6 +3439,7 @@ Panel {
                   secondaryValues: root.activeHistory.tx
                   autoScale: true
                   emptyLabel: "awaiting rate sample"
+                  tooltipText: root.sparklineTooltip("net", root.activeHistory.rx, root.activeHistory.tx, null)
                   strokeColor: root.stateColor("pass")
                   secondaryColor: Commons.Color.accent
                   gridColor: root.rule
@@ -3321,8 +3562,119 @@ Panel {
                     }
                   }
 
+                  Rectangle {
+                    id: rebootPill
+                    visible: netSysCard.showRebootPill
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(20)
+                    radius: Style.space(5)
+                    color: rebootMouse.containsMouse
+                      ? Util.alpha(netSysCard.rm !== null ? root.stateColor("warn") : root.ink, 0.22)
+                      : Util.alpha(netSysCard.rm !== null ? root.stateColor("warn") : root.ink, netSysCard.rmMuted ? 0.08 : 0.16)
+                    border.width: 1
+                    border.color: netSysCard.rmMuted ? root.cardEdge : Util.alpha(root.stateColor("warn"), 0.50)
+
+                    RowLayout {
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      spacing: Style.space(4)
+
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        text: netSysCard.rm !== null ? "Reboot required" : "No reboot needed"
+                        color: netSysCard.rm !== null ? root.stateColor("warn") : root.inkDim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: netSysCard.rmMuted ? "MUTED" : "MUTE"
+                        color: netSysCard.rmMuted ? root.inkMuted : root.stateColor("warn")
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
+                    }
+
+                    MouseArea {
+                      id: rebootMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleWarningMute(root.activeHost, "reboot-required")
+
+                      PanelToolTip {
+                        visible: rebootMouse.containsMouse
+                        text: netSysCard.rmMuted
+                          ? "Reboot-required alert muted · click to unmute"
+                          : "/run/reboot-required is present on this host · click to mute"
+                      }
+                    }
+                  }
+
+                  Rectangle {
+                    id: psiPill
+                    visible: netSysCard.showPsiPill
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(20)
+                    radius: Style.space(5)
+                    readonly property string pillState: netSysCard.pm !== null ? netSysCard.pm.state : "warn"
+                    color: psiMouse.containsMouse
+                      ? Util.alpha(netSysCard.pm !== null ? root.stateColor(pillState) : root.ink, 0.22)
+                      : Util.alpha(netSysCard.pm !== null ? root.stateColor(pillState) : root.ink, netSysCard.pmMuted ? 0.08 : 0.16)
+                    border.width: 1
+                    border.color: netSysCard.pmMuted ? root.cardEdge : Util.alpha(root.stateColor(pillState), 0.50)
+
+                    RowLayout {
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      spacing: Style.space(4)
+
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        text: netSysCard.pm !== null ? ("PSI " + netSysCard.pm.detail) : "PSI calm"
+                        color: netSysCard.pm !== null ? root.stateColor(psiPill.pillState) : root.inkDim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: netSysCard.pmMuted ? "MUTED" : "MUTE"
+                        color: netSysCard.pmMuted ? root.inkMuted : root.stateColor(psiPill.pillState)
+                        font.family: root.fontFamily
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                        font.bold: true
+                      }
+                    }
+
+                    MouseArea {
+                      id: psiMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleWarningMute(root.activeHost, "psi-pressure")
+
+                      PanelToolTip {
+                        visible: psiMouse.containsMouse
+                        text: netSysCard.pm
+                          ? netSysCard.pm.tooltip + (netSysCard.pmMuted ? "\nMuted · click to unmute" : "\nClick to mute")
+                          : "PSI pressure alert muted · click to unmute"
+                      }
+                    }
+                  }
+
                   Text {
-                    visible: !netSysCard.showSystemdPill && !netSysCard.showKeyPill
+                    visible: !netSysCard.showSystemdPill && !netSysCard.showKeyPill && !netSysCard.showRebootPill && !netSysCard.showPsiPill
                     textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: root.hostInfo && root.hostInfo.kernel ? `kernel ${root.hostInfo.kernel}` : "systemd clean"

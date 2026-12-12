@@ -4,6 +4,25 @@ export type ContainerRuntime = "docker" | "podman" | "kvm" | "pve" | "lxc";
 
 export type TailnetConnectionType = "self" | "direct" | "relay" | "unknown" | "offline";
 
+export interface PsiMetrics {
+  /** 1-minute "some" stall percentage (0..100). */
+  cpuAvg60: number | null;
+  memAvg60: number | null;
+  ioAvg60: number | null;
+}
+
+export interface StoragePoolHealth {
+  kind: "zfs" | "btrfs";
+  /** ZFS pool name or btrfs primary mount point. */
+  name: string;
+  /** ZFS state ("ONLINE", "DEGRADED", "FAULTED", ...) or btrfs ("OK", "ERRORS"). */
+  health: string;
+  /** Sum of btrfs device error counters when kind === "btrfs". */
+  errors?: number;
+  /** ZFS capacity percentage when reported. */
+  capacityPercent?: number | null;
+}
+
 export interface HostMetrics {
   hostname: string;
   cpuCount: number;
@@ -31,6 +50,12 @@ export interface HostMetrics {
   cpuTempC?: number | null;
   /** Failed systemd unit names (capped at 16). Empty when clean or non-systemd. */
   failedUnits?: string[];
+  /** Linux Pressure Stall Information (/proc/pressure/{cpu,memory,io} some avg60). */
+  psi?: PsiMetrics;
+  /** True when /run/reboot-required or /var/run/reboot-required exists. */
+  rebootRequired?: boolean;
+  /** Read-only ZFS zpool health and btrfs device error summaries. */
+  storageHealth?: StoragePoolHealth[];
 }
 
 export interface DiskMetrics {
@@ -116,6 +141,8 @@ export interface TailnetDevice {
   /** Tailscale tunnel bytes received/transmitted. */
   rxBytes?: number;
   txBytes?: number;
+  /** Advertised primary subnet routes (excluding default 0.0.0.0/0 and ::/0). */
+  primaryRoutes?: string[];
 }
 
 export interface TailnetSnapshot {
@@ -126,4 +153,12 @@ export interface TailnetSnapshot {
   error: string;
   /** Local Tailscale daemon version string when reported. */
   version?: string;
+  /** Daemon-reported health warning strings from tailscale status --json. */
+  health?: string[];
+  /** Latest Tailscale version when ClientVersion reports an available update. */
+  latestVersion?: string;
+  /** True when ClientVersion.RunningLatest is explicitly false. */
+  updateAvailable?: boolean;
+  /** True when ClientVersion flags an urgent security update. */
+  urgentUpdate?: boolean;
 }

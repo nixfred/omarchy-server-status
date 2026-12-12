@@ -558,23 +558,51 @@ Item {
                       }
                     }
 
-                    Text {
-                      textFormat: Text.PlainText
+                    Item {
                       Layout.fillWidth: true
-                      text: rowCard.issues.length > 0
-                        ? rowCard.issues.map(function(item) { return item.label }).slice(0, 2).join(" · ") + (rowCard.issues.length > 2 ? ` +${rowCard.issues.length - 2}` : "")
-                        : (rowCard.modelData.missing === true
-                            ? "Not on this tailnet"
-                            : (rowCard.metrics.uptimeText !== ""
-                                ? `${root.host.displayIp(root.host.primaryIp(rowCard.modelData))} · up ${rowCard.metrics.uptimeText}`
-                                : `${root.host.displayIp(root.host.primaryIp(rowCard.modelData)) || rowCard.modelData.kind}`))
-                      color: rowCard.issues.length > 0
-                        ? root.host.stateColor(rowCard.state)
-                        : (rowCard.modelData.missing === true ? root.host.stateColor("fail") : root.host.inkDim)
-                      font.family: root.host.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: rowCard.issues.length > 0
-                      elide: Text.ElideRight
+                      Layout.preferredHeight: issueSubTxt.implicitHeight
+
+                      Text {
+                        id: issueSubTxt
+                        anchors.fill: parent
+                        textFormat: Text.PlainText
+                        text: rowCard.issues.length > 0
+                          ? rowCard.issues.map(function(item) { return item.label }).slice(0, 2).join(" · ") + (rowCard.issues.length > 2 ? ` +${rowCard.issues.length - 2}` : "")
+                          : (rowCard.modelData.missing === true
+                              ? "Not on this tailnet"
+                              : (rowCard.metrics.uptimeText !== ""
+                                  ? `${root.host.displayIp(root.host.primaryIp(rowCard.modelData))} · up ${rowCard.metrics.uptimeText}`
+                                  : `${root.host.displayIp(root.host.primaryIp(rowCard.modelData)) || rowCard.modelData.kind}`))
+                        color: rowCard.issues.length > 0
+                          ? root.host.stateColor(rowCard.state)
+                          : (rowCard.modelData.missing === true ? root.host.stateColor("fail") : root.host.inkDim)
+                        font.family: root.host.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: rowCard.issues.length > 0
+                        font.underline: issueSubMouse.containsMouse && rowCard.issues.length > 0
+                        elide: Text.ElideRight
+                      }
+
+                      MouseArea {
+                        id: issueSubMouse
+                        anchors.fill: parent
+                        visible: rowCard.issues.length > 0
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          if (rowCard.issues.length > 0)
+                            root.host.toggleWarningMute(rowCard.target, rowCard.issues[0].id)
+                        }
+
+                        PanelToolTip {
+                          visible: issueSubMouse.containsMouse && rowCard.issues.length > 0
+                          text: rowCard.issues.length > 0
+                            ? ("Click to mute: " + rowCard.issues[0].label
+                                + (rowCard.issues.length > 1 ? ("\n+" + (rowCard.issues.length - 1) + " more active issue" + (rowCard.issues.length === 2 ? "" : "s")) : ""))
+                            : ""
+                        }
+                      }
                     }
                   }
                 }

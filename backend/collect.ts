@@ -2,7 +2,9 @@ import type {
   ContainerMetrics,
   DiskMetrics,
   HostMetrics,
+  PsiMetrics,
   ServerSnapshot,
+  StoragePoolHealth,
 } from "./model";
 
 const SSH_TIMEOUT_MS = 20_000;
@@ -13,6 +15,7 @@ const MAX_STDERR_DRAIN_BYTES = 131_072; // 128 KiB hard ceiling before killing r
 const MAX_CONTAINERS = 256;
 const MAX_DISKS = 64;
 const MAX_FAILED_UNITS = 16;
+const MAX_STORAGE_POOLS = 32;
 
 /**
  * Send SIGTERM to a subprocess and escalate to SIGKILL after KILL_ESCALATION_MS
@@ -170,6 +173,15 @@ printf 'TEMP=%s\n' "$TEMP_RAW"
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF>0 {print "FAILED=" $1}' | head -n 16 || true
 fi
+for p in cpu memory io; do
+  if [ -r "/proc/pressure/$p" ]; then
+    val=$(awk '/^some /{for(i=2;i<=NF;i++) if($i~/^avg60=/){sub(/^avg60=/,"",$i); print $i; exit}}' "/proc/pressure/$p" 2>/dev/null || true)
+    [ -n "$val" ] && printf 'PSI_%s=%s\n' "$p" "$val"
+  fi
+done
+if [ -e /run/reboot-required ] || [ -e /var/run/reboot-required ]; then
+  printf 'REBOOT=1\n'
+fi
 echo "@@MEMINFO@@"
 cat /proc/meminfo 2>/dev/null || true
 echo "@@MEM@@"
@@ -177,6 +189,20 @@ free -b 2>/dev/null | sed -n "2p;3p" || true
 echo "@@DISK@@"
 DF_ARGS="-B1 --output=source,fstype,target,size,used,avail -x tmpfs -x devtmpfs -x overlay -x squashfs -x iso9660 -x efivarfs -x devpts -x fuse.lxcfs -x autofs"
 (timeout 4 df $DF_ARGS 2>/dev/null || df -l $DF_ARGS 2>/dev/null) | tail -n +2 || true
+echo "@@STORAGE_HEALTH@@"
+if command -v zpool >/dev/null 2>&1; then
+  run_to 4 zpool list -H -o name,health,cap 2>/dev/null | awk 'NF>=2 {print "ZFS\t" $1 "\t" $2 "\t" $3}' || true
+fi
+if command -v btrfs >/dev/null 2>&1; then
+  awk '$3=="btrfs" && !seen[$1]++ {print $2}' /proc/mounts 2>/dev/null | head -n 8 | while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    out=$(run_to 4 btrfs device stats "$mp" 2>/dev/null || ([ "$HAS_SUDO" -eq 1 ] && run_to 4 sudo -n btrfs device stats "$mp" 2>/dev/null) || true)
+    if [ -n "$out" ]; then
+      errs=$(printf '%s\n' "$out" | awk '{s+=$NF} END{print s+0}')
+      printf 'BTRFS\t%s\t%s\n' "$mp" "$errs"
+    fi
+  done || true
+fi
 echo "@@NET@@"
 tail -n +3 /proc/net/dev 2>/dev/null || true
 dump_engine() {
@@ -546,17 +572,70 @@ function parseCpuStat(lines: string[]): { total: number; idle: number } | null {
   return total > 0 ? { total, idle } : null;
 }
 
+function parsePsiNumber(raw: string): number | null {
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < 0 || n > 100) return null;
+  return Math.round(n * 10) / 10;
+}
+
+export function parseStorageHealth(lines: string[]): StoragePoolHealth[] {
+  const pools: StoragePoolHealth[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    if (pools.length >= MAX_STORAGE_POOLS) break;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const kindRaw = parts[0].trim().toUpperCase();
+    const name = parts[1].trim();
+    if (!name) continue;
+    if (kindRaw === "ZFS") {
+      const health = parts[2].trim().toUpperCase();
+      if (!health) continue;
+      const key = `zfs:${name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const capRaw = (parts[3] || "").trim().replace(/%$/, "");
+      const capNum = capRaw !== "" && capRaw !== "-" ? Number(capRaw) : NaN;
+      const entry: StoragePoolHealth = { kind: "zfs", name, health };
+      if (Number.isFinite(capNum) && capNum >= 0 && capNum <= 100) {
+        entry.capacityPercent = Math.round(capNum);
+      }
+      pools.push(entry);
+    } else if (kindRaw === "BTRFS") {
+      const errs = Number(parts[2].trim());
+      if (!Number.isFinite(errs) || errs < 0) continue;
+      const key = `btrfs:${name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const count = Math.round(errs);
+      pools.push({
+        kind: "btrfs",
+        name,
+        health: count > 0 ? "ERRORS" : "OK",
+        errors: count,
+      });
+    }
+  }
+  return pools;
+}
+
 function parseSysSection(lines: string[]): {
   osName?: string;
   kernel?: string;
   cpuTempC?: number | null;
   failedUnits?: string[];
+  psi?: PsiMetrics;
+  rebootRequired?: boolean;
 } {
   let osName: string | undefined;
   let kernel: string | undefined;
   let cpuTempC: number | null | undefined;
   const failedUnits: string[] = [];
   const seenUnits = new Set<string>();
+  let psiCpu: number | null = null;
+  let psiMem: number | null = null;
+  let psiIo: number | null = null;
+  let rebootRequired = false;
 
   for (const line of lines) {
     if (line.startsWith("OS=")) {
@@ -580,6 +659,14 @@ function parseSysSection(lines: string[]): {
         seenUnits.add(unit);
         failedUnits.push(unit);
       }
+    } else if (line.startsWith("PSI_cpu=")) {
+      psiCpu = parsePsiNumber(line.slice(8));
+    } else if (line.startsWith("PSI_memory=")) {
+      psiMem = parsePsiNumber(line.slice(11));
+    } else if (line.startsWith("PSI_io=")) {
+      psiIo = parsePsiNumber(line.slice(7));
+    } else if (line.trim() === "REBOOT=1") {
+      rebootRequired = true;
     }
   }
 
@@ -588,11 +675,17 @@ function parseSysSection(lines: string[]): {
     kernel?: string;
     cpuTempC?: number | null;
     failedUnits?: string[];
+    psi?: PsiMetrics;
+    rebootRequired?: boolean;
   } = {};
   if (osName !== undefined) out.osName = osName;
   if (kernel !== undefined) out.kernel = kernel;
   if (cpuTempC !== undefined) out.cpuTempC = cpuTempC;
   if (failedUnits.length > 0) out.failedUnits = failedUnits;
+  if (psiCpu !== null || psiMem !== null || psiIo !== null) {
+    out.psi = { cpuAvg60: psiCpu, memAvg60: psiMem, ioAvg60: psiIo };
+  }
+  if (rebootRequired) out.rebootRequired = true;
   return out;
 }
 
@@ -657,6 +750,7 @@ export function parseHost(sections: Map<string, string[]>): HostMetrics | null {
 
   const stat = parseCpuStat(sections.get("STAT") || []);
   const sys = parseSysSection(sections.get("SYS") || []);
+  const storageHealth = parseStorageHealth(sections.get("STORAGE_HEALTH") || []);
 
   const result: HostMetrics = {
     hostname: hostname.trim(),
@@ -682,6 +776,9 @@ export function parseHost(sections: Map<string, string[]>): HostMetrics | null {
   if (sys.kernel) result.kernel = sys.kernel;
   if (sys.cpuTempC !== undefined) result.cpuTempC = sys.cpuTempC;
   if (sys.failedUnits) result.failedUnits = sys.failedUnits;
+  if (sys.psi) result.psi = sys.psi;
+  if (sys.rebootRequired) result.rebootRequired = true;
+  if (storageHealth.length > 0) result.storageHealth = storageHealth;
   return result;
 }
 
