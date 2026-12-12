@@ -1053,8 +1053,9 @@ VMID       Status     Lock         Name
     expect(parseSize("1PiB")).toBe(1024 ** 5);
   });
 
-  test("REMOTE_SCRIPT guards pipefail, protects df from NFS hangs, avoids sudo spam, and queries both KVM URIs", () => {
+  test("REMOTE_SCRIPT guards pipefail, protects df from NFS hangs, avoids sudo spam, falls back when hostname is absent, and queries both KVM URIs", () => {
     expect(REMOTE_SCRIPT).toContain("set -o pipefail 2>/dev/null || true");
+    expect(REMOTE_SCRIPT).toContain("hostname 2>/dev/null || uname -n 2>/dev/null || cat /proc/sys/kernel/hostname");
     expect(REMOTE_SCRIPT).toContain("timeout 4 df");
     expect(REMOTE_SCRIPT).toContain("if docker version >/dev/null 2>&1; then DOCKER=\"docker\"");
     expect(REMOTE_SCRIPT).toContain("dump_kvm_uri qemu:///system || true");

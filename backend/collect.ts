@@ -57,7 +57,7 @@ export async function readBounded(
 export const REMOTE_SCRIPT = `
 set -o pipefail 2>/dev/null || true
 echo "@@HOST@@"
-hostname
+hostname 2>/dev/null || uname -n 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown
 nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1
 cat /proc/loadavg
 cat /proc/uptime
