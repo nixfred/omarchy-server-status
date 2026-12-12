@@ -65,6 +65,13 @@ Item {
   readonly property real headerOverhead: Style.space(62)
   readonly property real listMaxHeight: Math.max(Style.space(120), root.maxBodyHeight - headerOverhead)
   readonly property real listHeight: Math.min(listNaturalHeight, listMaxHeight)
+  readonly property bool compactCols: width > 0 && width < Style.space(720)
+  readonly property int colSpacing: compactCols ? Style.space(6) : Style.space(10)
+  readonly property int colHostMin: compactCols ? Style.space(96) : Style.space(150)
+  readonly property int colLinkW: compactCols ? Style.space(72) : Style.space(92)
+  readonly property int colMeterW: compactCols ? Style.space(64) : Style.space(86)
+  readonly property int colWorkW: compactCols ? Style.space(68) : Style.space(90)
+  readonly property int colActionsW: compactCols ? Style.space(58) : Style.space(70)
 
   component MiniBar: Item {
     id: mb
@@ -293,12 +300,12 @@ Item {
         anchors.fill: parent
         anchors.leftMargin: Style.space(10)
         anchors.rightMargin: Style.space(8) + (fleetFlick.contentHeight > fleetFlick.height ? Style.space(8) : 0)
-        spacing: Style.space(10)
+        spacing: root.colSpacing
 
         Text {
           textFormat: Text.PlainText
           Layout.fillWidth: true
-          Layout.minimumWidth: Style.space(150)
+          Layout.minimumWidth: root.colHostMin
           text: "HOST"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
@@ -309,10 +316,10 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          Layout.minimumWidth: Style.space(92)
-          Layout.preferredWidth: Style.space(92)
-          Layout.maximumWidth: Style.space(92)
-          text: "LINK · RTT"
+          Layout.minimumWidth: root.colLinkW
+          Layout.preferredWidth: root.colLinkW
+          Layout.maximumWidth: root.colLinkW
+          text: root.compactCols ? "LINK" : "LINK · RTT"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
           font.pixelSize: Style.font.caption
@@ -322,9 +329,9 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          Layout.minimumWidth: Style.space(86)
-          Layout.preferredWidth: Style.space(86)
-          Layout.maximumWidth: Style.space(86)
+          Layout.minimumWidth: root.colMeterW
+          Layout.preferredWidth: root.colMeterW
+          Layout.maximumWidth: root.colMeterW
           text: "CPU"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
@@ -335,10 +342,10 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          Layout.minimumWidth: Style.space(86)
-          Layout.preferredWidth: Style.space(86)
-          Layout.maximumWidth: Style.space(86)
-          text: "MEMORY"
+          Layout.minimumWidth: root.colMeterW
+          Layout.preferredWidth: root.colMeterW
+          Layout.maximumWidth: root.colMeterW
+          text: root.compactCols ? "MEM" : "MEMORY"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
           font.pixelSize: Style.font.caption
@@ -348,10 +355,10 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          Layout.minimumWidth: Style.space(86)
-          Layout.preferredWidth: Style.space(86)
-          Layout.maximumWidth: Style.space(86)
-          text: "MAX DISK"
+          Layout.minimumWidth: root.colMeterW
+          Layout.preferredWidth: root.colMeterW
+          Layout.maximumWidth: root.colMeterW
+          text: root.compactCols ? "DISK" : "MAX DISK"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
           font.pixelSize: Style.font.caption
@@ -361,10 +368,10 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          Layout.minimumWidth: Style.space(90)
-          Layout.preferredWidth: Style.space(90)
-          Layout.maximumWidth: Style.space(90)
-          text: "WORKLOADS"
+          Layout.minimumWidth: root.colWorkW
+          Layout.preferredWidth: root.colWorkW
+          Layout.maximumWidth: root.colWorkW
+          text: root.compactCols ? "WORK" : "WORKLOADS"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
           font.pixelSize: Style.font.caption
@@ -374,11 +381,11 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          Layout.minimumWidth: Style.space(70)
-          Layout.preferredWidth: Style.space(70)
-          Layout.maximumWidth: Style.space(70)
+          Layout.minimumWidth: root.colActionsW
+          Layout.preferredWidth: root.colActionsW
+          Layout.maximumWidth: root.colActionsW
           horizontalAlignment: Text.AlignRight
-          text: "ACTIONS"
+          text: root.compactCols ? "" : "ACTIONS"
           color: root.host.inkMuted
           font.family: root.host.fontFamily
           font.pixelSize: Style.font.caption
@@ -472,12 +479,12 @@ Item {
                 anchors.fill: parent
                 anchors.leftMargin: Style.space(10)
                 anchors.rightMargin: Style.space(8)
-                spacing: Style.space(10)
+                spacing: root.colSpacing
 
                 // Host identity
                 RowLayout {
                   Layout.fillWidth: true
-                  Layout.minimumWidth: Style.space(150)
+                  Layout.minimumWidth: root.colHostMin
                   spacing: Style.space(8)
 
                   Rectangle {
@@ -574,9 +581,9 @@ Item {
 
                 // Tailscale Link + SSH RTT
                 ColumnLayout {
-                  Layout.minimumWidth: Style.space(92)
-                  Layout.preferredWidth: Style.space(92)
-                  Layout.maximumWidth: Style.space(92)
+                  Layout.minimumWidth: root.colLinkW
+                  Layout.preferredWidth: root.colLinkW
+                  Layout.maximumWidth: root.colLinkW
                   spacing: 1
 
                   Text {
@@ -605,9 +612,9 @@ Item {
 
                 // CPU
                 MiniBar {
-                  Layout.minimumWidth: Style.space(86)
-                  Layout.preferredWidth: Style.space(86)
-                  Layout.maximumWidth: Style.space(86)
+                  Layout.minimumWidth: root.colMeterW
+                  Layout.preferredWidth: root.colMeterW
+                  Layout.maximumWidth: root.colMeterW
                   hasValue: rowCard.metrics.hasData
                   value: rowCard.metrics.cpuFrac
                   label: rowCard.metrics.cpuLabel
@@ -616,9 +623,9 @@ Item {
 
                 // Memory
                 MiniBar {
-                  Layout.minimumWidth: Style.space(86)
-                  Layout.preferredWidth: Style.space(86)
-                  Layout.maximumWidth: Style.space(86)
+                  Layout.minimumWidth: root.colMeterW
+                  Layout.preferredWidth: root.colMeterW
+                  Layout.maximumWidth: root.colMeterW
                   hasValue: rowCard.metrics.hasData
                   value: rowCard.metrics.memFrac
                   label: rowCard.metrics.memLabel
@@ -627,9 +634,9 @@ Item {
 
                 // Worst Disk
                 MiniBar {
-                  Layout.minimumWidth: Style.space(86)
-                  Layout.preferredWidth: Style.space(86)
-                  Layout.maximumWidth: Style.space(86)
+                  Layout.minimumWidth: root.colMeterW
+                  Layout.preferredWidth: root.colMeterW
+                  Layout.maximumWidth: root.colMeterW
                   hasValue: rowCard.metrics.hasData && rowCard.metrics.diskLabel !== "--"
                   value: rowCard.metrics.diskFrac
                   label: rowCard.metrics.diskLabel
@@ -638,9 +645,9 @@ Item {
 
                 // Workloads summary
                 ColumnLayout {
-                  Layout.minimumWidth: Style.space(90)
-                  Layout.preferredWidth: Style.space(90)
-                  Layout.maximumWidth: Style.space(90)
+                  Layout.minimumWidth: root.colWorkW
+                  Layout.preferredWidth: root.colWorkW
+                  Layout.maximumWidth: root.colWorkW
                   spacing: 1
 
                   Text {
@@ -673,9 +680,9 @@ Item {
 
                 // Quick action icons (SSH + Mute)
                 Row {
-                  Layout.minimumWidth: Style.space(70)
-                  Layout.preferredWidth: Style.space(70)
-                  Layout.maximumWidth: Style.space(70)
+                  Layout.minimumWidth: root.colActionsW
+                  Layout.preferredWidth: root.colActionsW
+                  Layout.maximumWidth: root.colActionsW
                   layoutDirection: Qt.RightToLeft
                   spacing: Style.space(4)
 

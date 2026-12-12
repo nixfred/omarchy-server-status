@@ -53,16 +53,23 @@ Item {
       if (cat === "linux" && !d.supportsMetrics) continue
       if (cat === "other" && d.supportsMetrics) continue
       if (q !== "") {
-        var hay = [
-          String(d.name || ""),
-          String(d.hostName || ""),
-          String(d.dnsName || ""),
-          String(d.kind || ""),
-          String(d.os || ""),
-          String(d.relay || ""),
-          (d.ips instanceof Array ? d.ips.join(" ") : ""),
-          (d.tags instanceof Array ? d.tags.join(" ") : "")
-        ].join(" ").toLowerCase()
+        var hay = host.privacyMode
+          ? [
+              String(host.displayHostName(d.sshHost, d.name, d) || ""),
+              (d.ips instanceof Array && d.ips.length > 0 ? "100.x.x.x" : ""),
+              String(d.kind || ""),
+              String(d.os || "")
+            ].join(" ").toLowerCase()
+          : [
+              String(d.name || ""),
+              String(d.hostName || ""),
+              String(d.dnsName || ""),
+              String(d.kind || ""),
+              String(d.os || ""),
+              String(d.relay || ""),
+              (d.ips instanceof Array ? d.ips.join(" ") : ""),
+              (d.tags instanceof Array ? d.tags.join(" ") : "")
+            ].join(" ").toLowerCase()
         if (hay.indexOf(q) < 0) continue
       }
       out.push(d)
@@ -73,7 +80,10 @@ Item {
   readonly property int columns: width >= Style.space(860) ? 4 : (width >= Style.space(580) ? 3 : 2)
   readonly property int tileHeight: Style.space(52)
   readonly property int tileGap: Style.space(6)
-  readonly property real listMaxHeight: Math.max(Style.space(130), root.maxBodyHeight - Style.space(96))
+  readonly property int maxVisibleMissing: 4
+  readonly property real chromeHeight: searchBarRow.height + contentCol.spacing
+    + (missingBanner.visible ? (missingBanner.height + contentCol.spacing) : 0)
+  readonly property real listMaxHeight: Math.max(Style.space(110), root.maxBodyHeight - chromeHeight)
   readonly property real listHeight: Math.min(Math.max(Style.space(90), nodeGrid.implicitHeight), listMaxHeight)
 
   component FilterPill: Rectangle {
@@ -131,6 +141,7 @@ Item {
 
     // Search + Filter row
     RowLayout {
+      id: searchBarRow
       width: parent.width
       spacing: Style.space(8)
 
@@ -164,7 +175,9 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
               visible: searchInput.text === ""
               textFormat: Text.PlainText
-              text: `Filter ${root.host.tailnetDevices.length} Tailscale nodes by name, IP, OS, or tag…  (/ to search)`
+              text: root.host.privacyMode
+                ? `Filter ${root.host.tailnetDevices.length} nodes…  (/ to search)`
+                : `Filter ${root.host.tailnetDevices.length} Tailscale nodes by name, IP, OS, or tag…  (/ to search)`
               color: root.host.inkMuted
               font.family: root.host.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -221,8 +234,10 @@ Item {
       }
     }
 
-    // Stale targets no longer on the tailnet
+    // Stale targets no longer on the tailnet (capped to one clean strip so it
+    // never pushes the bounded node grid into page scroll).
     Rectangle {
+      id: missingBanner
       visible: root.missingTargets.length > 0
       width: parent.width
       height: missingRow.implicitHeight + Style.space(12)
@@ -250,12 +265,12 @@ Item {
         }
 
         Repeater {
-          model: root.missingTargets
+          model: root.missingTargets.slice(0, root.maxVisibleMissing)
 
           Rectangle {
             id: missingPill
             required property var modelData
-            width: missTxt.implicitWidth + Style.space(14)
+            width: Math.min(Style.space(160), missTxt.implicitWidth + Style.space(14))
             height: Style.space(22)
             radius: height / 2
             color: Util.alpha(root.host.stateColor("fail"), 0.22)
@@ -265,12 +280,14 @@ Item {
             Text {
               id: missTxt
               anchors.centerIn: parent
+              width: Math.min(implicitWidth, parent.width - Style.space(12))
               textFormat: Text.PlainText
               text: `${root.host.displayHostName(modelData.sshHost, modelData.name, modelData)} ×`
               color: root.host.ink
               font.family: root.host.fontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
+              elide: Text.ElideRight
             }
 
             MouseArea {
@@ -278,6 +295,27 @@ Item {
               cursorShape: Qt.PointingHandCursor
               onClicked: root.host.toggleMonitored(missingPill.modelData)
             }
+          }
+        }
+
+        Rectangle {
+          visible: root.missingTargets.length > root.maxVisibleMissing
+          width: moreMissTxt.implicitWidth + Style.space(12)
+          height: Style.space(22)
+          radius: height / 2
+          color: Util.alpha(root.host.stateColor("fail"), 0.14)
+          border.width: 1
+          border.color: Util.alpha(root.host.stateColor("fail"), 0.50)
+
+          Text {
+            id: moreMissTxt
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: `+${root.missingTargets.length - root.maxVisibleMissing} more`
+            color: root.host.stateColor("fail")
+            font.family: root.host.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
           }
         }
       }

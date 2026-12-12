@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.0.5"
+  readonly property string pluginVersion: "1.0.6"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -760,7 +760,12 @@ Panel {
     if (device.missing === true) return "Not on tailnet"
     if (device.self === true) return "This host"
     if (!device.online) return "Offline"
-    if (device.connectionType === "relay" && device.relay) return "DERP " + String(device.relay).toUpperCase()
+    if (device.connectionType === "relay" && device.relay) {
+      return privacyMode ? "DERP" : ("DERP " + String(device.relay).toUpperCase())
+    }
+    if (device.connectionType === "unknown") {
+      return device.exitNode === true ? "Connected · Exit" : "Connected"
+    }
     if (device.exitNode === true) return "Direct · Exit"
     return "Direct"
   }
@@ -813,6 +818,7 @@ Panel {
     if (id === "uptime") return detail.split(" · ")[0]
     if (id === "tailscale-ip") return "100.x.x.x"
     if (id === "magic-dns") return "host.tailnet.example"
+    if (id === "saved-target") return displayDns(activeHost, detail, activeDevice)
     if (id === "tailscale-tags") return "Private tags"
     if (id === "systemd-failed") return detail.split(" · ")[0]
     return detail

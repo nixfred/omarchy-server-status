@@ -33,6 +33,9 @@ Item {
   implicitHeight: compact ? Style.space(24) : Style.space(120)
 
   readonly property bool animationActive: root.animate && Style.reduceMotion !== true && root.visible
+  // Keep compact bar chip at zero idle CPU: animate only during active refresh
+  // pulses in compact mode, while full hero/About chips keep smooth orbital motion.
+  readonly property bool tickRunning: root.animationActive && (!root.compact || root.activity > 0.01)
   readonly property real phaseStep: tick.interval / 5600
 
   function clamp01(value) {
@@ -49,7 +52,7 @@ Item {
     id: tick
     interval: 100
     repeat: true
-    running: root.animationActive
+    running: root.tickRunning
     onTriggered: {
       root.phase = (root.phase + root.phaseStep) % 1
       canvas.requestPaint()
@@ -66,6 +69,8 @@ Item {
   onActivityChanged: repaint()
   onAlertCountChanged: repaint()
   onAnimateChanged: repaint()
+  onCompactChanged: repaint()
+  onTickRunningChanged: repaint()
   onVisibleChanged: repaint()
 
   Canvas {
@@ -90,7 +95,7 @@ Item {
       var bA = root.clamp01(root.bladeA)
       var bB = root.clamp01(root.bladeB)
       var bC = root.clamp01(root.bladeC)
-      var breath = root.animationActive ? Math.sin(t) : 0
+      var breath = root.tickRunning ? Math.sin(t) : 0
 
       var bodyW = size * (root.compact ? 0.56 : 0.44)
       var bodyH = size * (root.compact ? 0.62 : 0.48)

@@ -5,12 +5,87 @@ import type {
   ServerSnapshot,
 } from "./model";
 
-const SSH_TIMEOUT_MS = 15_000;
+const SSH_TIMEOUT_MS = 20_000;
+const KILL_ESCALATION_MS = 1_000;
 const MAX_SSH_STDOUT_BYTES = 1_048_576; // 1 MiB
 const MAX_SSH_STDERR_BYTES = 16_384;
+const MAX_STDERR_DRAIN_BYTES = 131_072; // 128 KiB hard ceiling before killing runaway stderr
 const MAX_CONTAINERS = 256;
 const MAX_DISKS = 64;
 const MAX_FAILED_UNITS = 16;
+
+/**
+ * Send SIGTERM to a subprocess and escalate to SIGKILL after KILL_ESCALATION_MS
+ * if it has not exited yet. Returns a cancel handle to clear the escalation
+ * timer once process.exited resolves.
+ */
+export function terminateProcess(
+  proc: { kill: (signal?: number | NodeJS.Signals) => void },
+): () => void {
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    proc.kill();
+  } catch {
+    // already exited
+  }
+  killTimer = setTimeout(() => {
+    try {
+      proc.kill(9);
+    } catch {
+      // already exited
+    }
+  }, KILL_ESCALATION_MS);
+  return () => {
+    if (killTimer !== null) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+}
+
+/**
+ * Collect stderr up to maxBytes without immediately killing the child on minor
+ * warnings/MOTD noise. If stderr keeps streaming past maxDrainBytes, invoke
+ * onRunaway so an infinite error loop still terminates cleanly.
+ */
+export async function readStderrBounded(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  onRunaway: () => void,
+  maxDrainBytes = MAX_STDERR_DRAIN_BYTES,
+): Promise<{ text: string; overflow: boolean; runaway: boolean }> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let kept = 0;
+  let total = 0;
+  let overflow = false;
+  let runaway = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (!overflow) {
+        if (kept + value.byteLength <= maxBytes) {
+          chunks.push(value);
+          kept += value.byteLength;
+        } else {
+          const remaining = maxBytes - kept;
+          if (remaining > 0) chunks.push(value.subarray(0, remaining));
+          overflow = true;
+        }
+      }
+      if (total > maxDrainBytes) {
+        runaway = true;
+        onRunaway();
+        break;
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return { text: Buffer.concat(chunks).toString("utf8"), overflow, runaway };
+}
 
 /**
  * Collect a stream under a byte budget. The cap sits at the producer,
@@ -56,6 +131,18 @@ export async function readBounded(
  */
 export const REMOTE_SCRIPT = `
 set -o pipefail 2>/dev/null || true
+run_to() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$@"
+  else
+    shift
+    "$@"
+  fi
+}
+HAS_SUDO=0
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  HAS_SUDO=1
+fi
 echo "@@HOST@@"
 hostname 2>/dev/null || uname -n 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo unknown
 nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1
@@ -96,28 +183,28 @@ dump_engine() {
   bin="$1"
   prefix="$2"
   echo "@@"\${prefix}"_PS@@"
-  [ -n "$bin" ] && $bin ps --all --format "{{json .}}" 2>/dev/null || true
+  [ -n "$bin" ] && run_to 4 $bin ps --all --format "{{json .}}" 2>/dev/null || true
   echo "@@"\${prefix}"_STATS@@"
-  [ -n "$bin" ] && $bin stats --no-stream --format "{{json .}}" 2>/dev/null || true
+  [ -n "$bin" ] && run_to 4 $bin stats --no-stream --format "{{json .}}" 2>/dev/null || true
   echo "@@"\${prefix}"_INSPECT@@"
-  ids=$([ -n "$bin" ] && $bin ps -aq 2>/dev/null || true)
+  ids=$([ -n "$bin" ] && run_to 4 $bin ps -aq 2>/dev/null || true)
   if [ -n "$ids" ]; then
-    $bin inspect --format '{"Name":{{json .Name}},"Restarts":{{.RestartCount}},"StartedAt":{{json .State.StartedAt}},"Status":{{json .State.Status}},"OOM":{{.State.OOMKilled}},"Health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}}}' $ids 2>/dev/null || true
+    run_to 4 $bin inspect --format '{"Name":{{json .Name}},"Restarts":{{.RestartCount}},"StartedAt":{{json .State.StartedAt}},"Status":{{json .State.Status}},"OOM":{{.State.OOMKilled}},"Health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}}}' $ids 2>/dev/null || true
   fi
 }
 DOCKER=""
 if command -v docker >/dev/null 2>&1; then
   if docker version >/dev/null 2>&1; then DOCKER="docker"
-  elif sudo -n docker version >/dev/null 2>&1; then DOCKER="sudo -n docker"; fi
+  elif [ "$HAS_SUDO" -eq 1 ] && sudo -n docker version >/dev/null 2>&1; then DOCKER="sudo -n docker"; fi
 fi
 PODMAN=""
 if command -v podman >/dev/null 2>&1; then
   if [ "$(id -u)" -eq 0 ]; then PODMAN="podman"
-  elif [ -n "$(podman ps -aq 2>/dev/null)" ]; then PODMAN="podman"
-  elif sudo -n podman version >/dev/null 2>&1; then PODMAN="sudo -n podman"
+  elif [ -n "$(run_to 4 podman ps -aq 2>/dev/null)" ]; then PODMAN="podman"
+  elif [ "$HAS_SUDO" -eq 1 ] && sudo -n podman version >/dev/null 2>&1; then PODMAN="sudo -n podman"
   elif podman version >/dev/null 2>&1; then PODMAN="podman"; fi
 fi
-if [ -n "$DOCKER" ] && $DOCKER info 2>/dev/null | grep -qi podman; then
+if [ -n "$DOCKER" ] && run_to 4 $DOCKER info 2>/dev/null | grep -qi podman; then
   [ -n "$PODMAN" ] || PODMAN="$DOCKER"
   DOCKER=""
 fi
@@ -127,11 +214,11 @@ dump_kvm_uri() {
   uri="$1"
   command -v virsh >/dev/null 2>&1 || return 1
   bin=""
-  if virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="virsh"
-  elif sudo -n virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="sudo -n virsh"
+  if run_to 4 virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="virsh"
+  elif [ "$HAS_SUDO" -eq 1 ] && run_to 4 sudo -n virsh -c "$uri" domstats --state >/dev/null 2>&1; then bin="sudo -n virsh"
   fi
   [ -n "$bin" ] || return 1
-  stats=$($bin -c "$uri" domstats --state --balloon --vcpu 2>/dev/null)
+  stats=$(run_to 4 $bin -c "$uri" domstats --state --balloon --vcpu 2>/dev/null)
   [ -n "$stats" ] || return 1
   echo "URI: $uri"
   printf '%s\n' "$stats"
@@ -142,11 +229,11 @@ dump_kvm_uri qemu:///system || true
 dump_kvm_uri qemu:///session || true
 echo "@@PVE_QM@@"
 if command -v qm >/dev/null 2>&1; then
-  qm list 2>/dev/null || sudo -n qm list 2>/dev/null || true
+  run_to 4 qm list 2>/dev/null || ([ "$HAS_SUDO" -eq 1 ] && run_to 4 sudo -n qm list 2>/dev/null) || true
 fi
 echo "@@PVE_PCT@@"
 if command -v pct >/dev/null 2>&1; then
-  pct list 2>/dev/null || sudo -n pct list 2>/dev/null || true
+  run_to 4 pct list 2>/dev/null || ([ "$HAS_SUDO" -eq 1 ] && run_to 4 sudo -n pct list 2>/dev/null) || true
 fi
 echo "@@END@@"
 `;
@@ -181,26 +268,36 @@ export async function runSsh(sshHost: string): Promise<{ stdout: string; error: 
   }
 
   let timedOut = false;
+  const cancelKills: Array<() => void> = [];
+  const killEscalated = () => {
+    cancelKills.push(terminateProcess(process));
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    process.kill();
+    killEscalated();
   }, SSH_TIMEOUT_MS);
 
   const [stdout, stderr, exitCode] = await Promise.all([
-    readBounded(process.stdout as ReadableStream<Uint8Array>, MAX_SSH_STDOUT_BYTES, () => process.kill()),
-    readBounded(process.stderr as ReadableStream<Uint8Array>, MAX_SSH_STDERR_BYTES, () => process.kill()),
+    readBounded(process.stdout as ReadableStream<Uint8Array>, MAX_SSH_STDOUT_BYTES, killEscalated),
+    readStderrBounded(process.stderr as ReadableStream<Uint8Array>, MAX_SSH_STDERR_BYTES, killEscalated),
     process.exited,
   ]);
   clearTimeout(timer);
+  for (const cancel of cancelKills) cancel();
 
   if (timedOut) return { stdout: "", error: `ssh ${sshHost} timed out` };
-  if (stdout.overflow || stderr.overflow) {
-    return { stdout: "", error: `ssh ${sshHost} output exceeded ${MAX_SSH_STDOUT_BYTES} bytes` };
+  if (stdout.overflow) {
+    return { stdout: "", error: `ssh ${sshHost} stdout exceeded ${MAX_SSH_STDOUT_BYTES} bytes` };
   }
-  if (exitCode !== 0 && !stdout.text.includes("@@HOST@@")) {
+  const hasSnapshot = stdout.text.includes("@@HOST@@");
+  if (stderr.runaway && !hasSnapshot) {
+    return { stdout: "", error: `ssh ${sshHost} stderr exceeded ${MAX_SSH_STDERR_BYTES} bytes` };
+  }
+  if (exitCode !== 0 && !hasSnapshot) {
     return {
       stdout: "",
-      error: stderr.text.trim().replace(/\s+/g, " ").slice(0, 240) || `ssh exited ${exitCode}`,
+      error: stderr.text.trim().replace(/\s+/g, " ").slice(0, 240)
+        || (stderr.overflow ? `ssh ${sshHost} stderr exceeded ${MAX_SSH_STDERR_BYTES} bytes` : `ssh exited ${exitCode}`),
     };
   }
   return { stdout: stdout.text, error: "" };
@@ -277,6 +374,11 @@ const IGNORED_FSTYPES = new Set([
   "overlay",
 ]);
 
+const LARGE_POOL_FSTYPES = new Set([
+  "zfs",
+  "btrfs",
+]);
+
 /**
  * df rows are `source fstype target size used avail`. Parse from both ends:
  * the three counters are always last and the source is always first, so a
@@ -296,15 +398,18 @@ export function parseDiskRows(lines: string[]): DiskRow[] {
 
     const source = parts[0];
     const fstype = parts[1];
+    const fstypeLower = fstype.toLowerCase();
     const mount = parts.slice(2, parts.length - 3).join(" ");
     if (!mount.startsWith("/")) continue;
 
     // Drop pseudo filesystems (e.g. Tencent Lighthouse COS mounts report
-    // hundreds of TB, efivarfs and Proxmox /etc/pve fuse config mounts are not
-    // user storage); anything above 50 TiB is not a local disk here.
-    if (totalBytes <= 0 || totalBytes >= 50 * 1024 ** 4) continue;
-    if (IGNORED_FSTYPES.has(fstype.toLowerCase())) continue;
-    if (source === "/dev/fuse" && fstype.toLowerCase() === "fuse") continue;
+    // hundreds of TB as ext4, efivarfs and Proxmox /etc/pve fuse config mounts
+    // are not user storage). Exempt ZFS/btrfs pools so real >50 TiB storage
+    // arrays are preserved.
+    if (totalBytes <= 0) continue;
+    if (totalBytes >= 50 * 1024 ** 4 && !LARGE_POOL_FSTYPES.has(fstypeLower)) continue;
+    if (IGNORED_FSTYPES.has(fstypeLower)) continue;
+    if (source === "/dev/fuse" && fstypeLower === "fuse") continue;
     if (
       mount.startsWith("/sys/") ||
       mount.startsWith("/proc/") ||
@@ -433,7 +538,10 @@ function parseCpuStat(lines: string[]): { total: number; idle: number } | null {
     .map(Number)
     .filter((n) => Number.isFinite(n) && n >= 0);
   if (nums.length < 4) return null;
-  const total = nums.reduce((acc, n) => acc + n, 0);
+  // Linux /proc/stat user (0) and nice (1) already include guest (8) and
+  // guest_nice (9); sum only the first 8 counters (user..steal) so KVM and
+  // Proxmox hypervisors do not double-count guest time.
+  const total = nums.slice(0, 8).reduce((acc, n) => acc + n, 0);
   const idle = (nums[3] ?? 0) + (nums[4] ?? 0);
   return total > 0 ? { total, idle } : null;
 }

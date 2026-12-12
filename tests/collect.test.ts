@@ -1403,3 +1403,141 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
     expect(panel).toContain("workloadFlick.contentY = 0");
   });
 });
+
+describe("v1.0.6 audit hardening and privacy fixes", () => {
+  test("excludes /proc/stat guest and guest_nice counters so hypervisor CPU is not double-counted", () => {
+    // user(1000) already includes guest(400); nice(100) already includes guest_nice(50).
+    // Summing all 10 fields would give 10450 instead of the true 10000.
+    const raw = `@@HOST@@
+kvm-host
+16
+1.20 1.10 1.00 2/300 1
+86400 0
+@@STAT@@
+cpu  1000 100 500 8000 400 0 0 0 400 50
+@@MEM@@
+Mem: 1000 200 800 0 0 800
+Swap: 0 0 0
+@@DISK@@
+/dev/sda1 ext4 / 10000 2000 8000
+@@NET@@
+@@END@@
+`;
+    const host = parseHost(splitSections(raw));
+    expect(host?.cpuTicksTotal).toBe(10000);
+    expect(host?.cpuTicksIdle).toBe(8400);
+  });
+
+  test("preserves >50 TiB ZFS and btrfs pools while still dropping >50 TiB pseudo ext4 COS mounts", () => {
+    const eightyTib = 80 * 1024 ** 4;
+    const rows = parseDiskRows([
+      `tank zfs /tank ${eightyTib} ${20 * 1024 ** 4} ${60 * 1024 ** 4}`,
+      `/dev/md0 btrfs /archive ${eightyTib} ${10 * 1024 ** 4} ${70 * 1024 ** 4}`,
+      `/dev/vdb1 ext4 /lhcos-data ${256 * 1024 ** 4} 0 ${256 * 1024 ** 4}`,
+    ]);
+    expect(rows.map((r) => `${r.fstype}:${r.mount}`)).toEqual(["zfs:/tank", "btrfs:/archive"]);
+  });
+
+  test("REMOTE_SCRIPT probes sudo once and bounds container/VM commands with run_to", () => {
+    expect(REMOTE_SCRIPT).toContain("sudo -n true >/dev/null 2>&1");
+    expect(REMOTE_SCRIPT).toContain('HAS_SUDO=1');
+    expect(REMOTE_SCRIPT).toContain('[ "$HAS_SUDO" -eq 1 ] && sudo -n docker version');
+    expect(REMOTE_SCRIPT).toContain('[ "$HAS_SUDO" -eq 1 ] && sudo -n podman version');
+    expect(REMOTE_SCRIPT).toContain("run_to 4 $bin stats --no-stream");
+    expect(REMOTE_SCRIPT).toContain("run_to 4 qm list");
+    expect(REMOTE_SCRIPT).toContain("run_to 4 pct list");
+  });
+
+  test("readStderrBounded keeps modest stderr noise without killing and triggers onRunaway past ceiling", async () => {
+    const { readStderrBounded } = await import("../backend/collect");
+    const streamOf = (...chunks: string[]) => new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    });
+    let killed = false;
+    const modest = await readStderrBounded(streamOf("a".repeat(20), "b".repeat(20)), 16, () => { killed = true; }, 128);
+    expect(modest.overflow).toBe(true);
+    expect(modest.runaway).toBe(false);
+    expect(modest.text).toBe("a".repeat(16));
+    expect(killed).toBe(false);
+
+    const runaway = await readStderrBounded(streamOf("x".repeat(100), "y".repeat(100)), 16, () => { killed = true; }, 128);
+    expect(runaway.overflow).toBe(true);
+    expect(runaway.runaway).toBe(true);
+    expect(killed).toBe(true);
+  });
+
+  test("terminateProcess sends SIGTERM immediately and can be cancelled before SIGKILL", async () => {
+    const { terminateProcess } = await import("../backend/collect");
+    const signals: Array<number | string | undefined> = [];
+    const cancel = terminateProcess({
+      kill(sig) { signals.push(sig); },
+    });
+    expect(signals).toEqual([undefined]);
+    cancel();
+  });
+
+  test("parseTailnetStatus sorts deterministically before capping, checks past KeyExpiry, and labels idle links unknown", () => {
+    const peers: Record<string, unknown> = {};
+    for (let i = 0; i < 600; i += 1) {
+      peers[`p${i}`] = { ID: `id${i}`, HostName: `z-node-${String(i).padStart(3, "0")}`, OS: "linux", Online: true };
+    }
+    peers.lateAlpha = {
+      ID: "alpha-1",
+      HostName: "aaa-first",
+      OS: "linux",
+      Online: true,
+      KeyExpiry: "2020-01-01T00:00:00Z",
+    };
+    const snap = parseTailnetStatus(JSON.stringify({
+      BackendState: "Running",
+      Self: { ID: "self-0", HostName: "zzz-self", OS: "linux", Online: true },
+      Peer: peers,
+    }));
+    expect(snap.devices.length).toBe(512);
+    expect(snap.devices[0].id).toBe("self-0");
+    expect(snap.devices[1].id).toBe("alpha-1");
+    expect(snap.devices[1].keyExpired).toBe(true);
+    expect(snap.devices[1].connectionType).toBe("unknown");
+  });
+
+  test("server-status CLI rejects flags passed as --host values", () => {
+    const proc = Bun.spawnSync(["bun", "run", "backend/server-status.ts", "status", "--host", "--compact"], {
+      cwd: new URL("..", import.meta.url).pathname,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    expect(proc.exitCode).toBe(2);
+    expect(new TextDecoder().decode(proc.stderr)).toContain("--host requires an ssh host alias");
+  });
+
+  test("ThemePalette.js parseColorsToml rejects 8-digit RGBA hex values", () => {
+    const source = readFileSync(new URL("../ThemePalette.js", import.meta.url), "utf8");
+    const { parseColorsToml } = new Function(source + "; return { parseColorsToml };")();
+    const parsed = parseColorsToml('green = "#11223344"\nyellow = "#e0af68" # inline comment\nred = #f7768e\n');
+    expect(parsed.green).toBeUndefined();
+    expect(parsed.yellow).toBe("#e0af68");
+    expect(parsed.red).toBe("#f7768e");
+  });
+
+  test("QML enforces privacy masking for saved-target, DERP relay, NodesView search, and zero-idle HostChip timer", () => {
+    const panel = readFileSync(new URL("../Panel.qml", import.meta.url), "utf8");
+    const nodes = readFileSync(new URL("../ui/NodesView.qml", import.meta.url), "utf8");
+    const chip = readFileSync(new URL("../ui/HostChip.qml", import.meta.url), "utf8");
+    const gauge = readFileSync(new URL("../ui/ArcGauge.qml", import.meta.url), "utf8");
+    const fleet = readFileSync(new URL("../ui/FleetView.qml", import.meta.url), "utf8");
+
+    expect(panel).toContain('if (id === "saved-target") return displayDns(');
+    expect(panel).toContain('return privacyMode ? "DERP" : ("DERP " + String(device.relay).toUpperCase())');
+    expect(panel).toContain('if (device.connectionType === "unknown")');
+    expect(nodes).toContain("var hay = host.privacyMode");
+    expect(nodes).toContain("root.host.privacyMode\n                ? `Filter ${root.host.tailnetDevices.length} nodes");
+    expect(nodes).toContain("id: missingBanner");
+    expect(nodes).toContain("missingBanner.visible ? (missingBanner.height + contentCol.spacing) : 0");
+    expect(chip).toContain("readonly property bool tickRunning: root.animationActive && (!root.compact || root.activity > 0.01)");
+    expect(gauge).toContain("var capAng = startAng + sweep");
+    expect(fleet).toContain("readonly property bool compactCols:");
+  });
+});

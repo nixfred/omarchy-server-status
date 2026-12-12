@@ -24,7 +24,7 @@ async function main(): Promise<void> {
     else if (argument === "--compact") compact = true;
     else if (argument === "--host") {
       const value = args[index + 1];
-      if (!value) {
+      if (!value || value.startsWith("-")) {
         console.error("--host requires an ssh host alias");
         process.exitCode = 2;
         return;

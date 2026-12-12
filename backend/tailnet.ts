@@ -1,4 +1,4 @@
-import { readBounded, spawnFailure } from "./collect";
+import { readBounded, readStderrBounded, spawnFailure, terminateProcess } from "./collect";
 import type { TailnetConnectionType, TailnetDevice, TailnetSnapshot } from "./model";
 
 const TAILSCALE_TIMEOUT_MS = 10_000;
@@ -50,7 +50,7 @@ function connectionTypeFor(
   if (!online) return "offline";
   if (curAddr !== "") return "direct";
   if (relay !== "") return "relay";
-  return "direct";
+  return "unknown";
 }
 
 function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
@@ -70,6 +70,10 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
   const keyExpiry = cleanTimestamp(source.KeyExpiry);
   const rxBytes = Number(source.RxBytes);
   const txBytes = Number(source.TxBytes);
+
+  const keyExpiryMs = keyExpiry !== "" ? Date.parse(keyExpiry) : NaN;
+  const keyExpired = Boolean(source.Expired)
+    || (Number.isFinite(keyExpiryMs) && keyExpiryMs <= Date.now());
 
   return {
     id: id || `${dnsName}|${hostName}`,
@@ -92,7 +96,7 @@ function parseDevice(value: unknown, self: boolean): TailnetDevice | null {
     exitNode: Boolean(source.ExitNode),
     exitNodeOption: Boolean(source.ExitNodeOption),
     keyExpiry,
-    keyExpired: Boolean(source.Expired),
+    keyExpired,
     rxBytes: Number.isFinite(rxBytes) && rxBytes > 0 ? rxBytes : 0,
     txBytes: Number.isFinite(txBytes) && txBytes > 0 ? txBytes : 0,
   };
@@ -109,8 +113,6 @@ export function parseTailnetStatus(raw: string): TailnetSnapshot {
     ? peerValue
     : Object.values(record(peerValue));
   for (const peer of peers) {
-    // Cap before the sort so an oversized peer map never materializes fully.
-    if (devices.length >= MAX_DEVICES) break;
     const device = parseDevice(peer, false);
     if (device) devices.push(device);
   }
@@ -119,13 +121,14 @@ export function parseTailnetStatus(raw: string): TailnetSnapshot {
     if (a.self !== b.self) return a.self ? -1 : 1;
     return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
   });
+  const cappedDevices = devices.slice(0, MAX_DEVICES);
 
   const version = String(parsed.Version || "");
   const snapshot: TailnetSnapshot = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     backendState: String(parsed.BackendState || "Unknown"),
-    devices,
+    devices: cappedDevices,
     error: "",
   };
   if (version) snapshot.version = version;
@@ -154,18 +157,23 @@ export async function collectTailnetSnapshot(): Promise<TailnetSnapshot> {
     };
   }
   let timedOut = false;
+  const cancelKills: Array<() => void> = [];
+  const killEscalated = () => {
+    cancelKills.push(terminateProcess(process));
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    process.kill();
+    killEscalated();
   }, TAILSCALE_TIMEOUT_MS);
   const [stdout, stderr, exitCode] = await Promise.all([
-    readBounded(process.stdout as ReadableStream<Uint8Array>, MAX_TAILSCALE_STDOUT_BYTES, () => process.kill()),
-    readBounded(process.stderr as ReadableStream<Uint8Array>, MAX_TAILSCALE_STDERR_BYTES, () => process.kill()),
+    readBounded(process.stdout as ReadableStream<Uint8Array>, MAX_TAILSCALE_STDOUT_BYTES, killEscalated),
+    readStderrBounded(process.stderr as ReadableStream<Uint8Array>, MAX_TAILSCALE_STDERR_BYTES, killEscalated),
     process.exited,
   ]);
   clearTimeout(timer);
+  for (const cancel of cancelKills) cancel();
 
-  if (timedOut || stdout.overflow || stderr.overflow || exitCode !== 0) {
+  if (timedOut || stdout.overflow) {
     return {
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
@@ -173,21 +181,43 @@ export async function collectTailnetSnapshot(): Promise<TailnetSnapshot> {
       devices: [],
       error: timedOut
         ? "tailscale status timed out"
-        : stdout.overflow || stderr.overflow
-          ? `tailscale status output exceeded ${MAX_TAILSCALE_STDOUT_BYTES} bytes`
-          : stderr.text.trim().replace(/\s+/g, " ").slice(0, 240) || `tailscale exited ${exitCode}`,
+        : `tailscale status stdout exceeded ${MAX_TAILSCALE_STDOUT_BYTES} bytes`,
     };
   }
 
-  try {
-    return parseTailnetStatus(stdout.text);
-  } catch (error) {
-    return {
-      schemaVersion: 1,
-      generatedAt: new Date().toISOString(),
-      backendState: "Invalid",
-      devices: [],
-      error: `Could not read tailscale status: ${String(error)}`,
-    };
+  if (exitCode === 0 && !stderr.runaway) {
+    try {
+      return parseTailnetStatus(stdout.text);
+    } catch (error) {
+      return {
+        schemaVersion: 1,
+        generatedAt: new Date().toISOString(),
+        backendState: "Invalid",
+        devices: [],
+        error: `Could not read tailscale status: ${String(error)}`,
+      };
+    }
   }
+
+  // If stderr overflowed/ran away or exitCode != 0, try parsing valid stdout first
+  // unless exitCode is non-zero without valid JSON.
+  if (stdout.text.trim() !== "") {
+    try {
+      const parsed = parseTailnetStatus(stdout.text);
+      if (parsed.backendState !== "Unknown" || parsed.devices.length > 0) return parsed;
+    } catch {
+      // fall through to error reporting
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    backendState: "Unavailable",
+    devices: [],
+    error: stderr.runaway
+      ? `tailscale status stderr exceeded ${MAX_TAILSCALE_STDERR_BYTES} bytes`
+      : stderr.text.trim().replace(/\s+/g, " ").slice(0, 240)
+        || (stderr.overflow ? `tailscale status stderr exceeded ${MAX_TAILSCALE_STDERR_BYTES} bytes` : `tailscale exited ${exitCode}`),
+  };
 }

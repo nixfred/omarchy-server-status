@@ -45,9 +45,10 @@ function parseColorsToml(raw) {
   var values = {};
   var lines = String(raw || "").split("\n");
   for (var i = 0; i < lines.length; i++) {
-    // Same shape the shell's own loader accepts: bare or quoted #rrggbb.
-    var match = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*["']?(#[0-9A-Fa-f]{6})/);
-    if (match) values[match[1]] = match[2].toLowerCase();
+    // Same shape the shell's own loader accepts: bare or quoted 6-digit #rrggbb
+    // (rejects 8-digit #rrggbbaa or trailing hex digits).
+    var match = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"(#[0-9A-Fa-f]{6})"|'(#[0-9A-Fa-f]{6})'|(#[0-9A-Fa-f]{6}))(?:\s*(?:#.*)?)?$/);
+    if (match) values[match[1]] = (match[2] || match[3] || match[4]).toLowerCase();
   }
   return values;
 }

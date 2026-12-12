@@ -2,7 +2,7 @@ export type FlowState = "pass" | "running" | "warn" | "fail" | "unknown" | "idle
 
 export type ContainerRuntime = "docker" | "podman" | "kvm" | "pve" | "lxc";
 
-export type TailnetConnectionType = "self" | "direct" | "relay" | "offline";
+export type TailnetConnectionType = "self" | "direct" | "relay" | "unknown" | "offline";
 
 export interface HostMetrics {
   hostname: string;

@@ -94,6 +94,18 @@ Item {
         c.beginPath()
         c.arc(cx, cy, r + strokeW * 0.72, startAng + sweep * fStart, startAng + sweep)
         c.stroke()
+      } else {
+        // When failAt sits at the 100% cap (e.g. CPU load >= 1.0), draw a crisp
+        // radial critical tick at the end of the sweep so pegged load reads clearly.
+        var capAng = startAng + sweep
+        var innerR = r + strokeW * 0.35
+        var outerR = r + strokeW * 0.95
+        c.lineWidth = 2.0
+        c.strokeStyle = Util.alpha(root.failColor, 0.72)
+        c.beginPath()
+        c.moveTo(cx + Math.cos(capAng) * innerR, cy + Math.sin(capAng) * innerR)
+        c.lineTo(cx + Math.cos(capAng) * outerR, cy + Math.sin(capAng) * outerR)
+        c.stroke()
       }
 
       // Active value arc (soft outer halo + crisp inner stroke)
