@@ -465,6 +465,11 @@ function diskGroupKey(row: DiskRow): string {
     const pool = row.source.split("/")[0];
     if (pool) return `zfs:${pool}`;
   }
+  // APFS volumes (disk3s5) and snapshots (disk3s1s1) share container disk3.
+  if (row.fstype.toLowerCase() === "apfs") {
+    const container = /^\/dev\/(disk\d+)s\d+(?:s\d+)?$/.exec(row.source);
+    if (container) return `apfs:${container[1]}`;
+  }
   return row.source;
 }
 

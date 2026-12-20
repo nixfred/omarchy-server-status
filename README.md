@@ -188,6 +188,8 @@ Start with these fields. Replace the example URL and UID. Add a `token` field co
 
 **Coverage.** Node Exporter or Grafana Alloy must supply CPU, load, uptime and memory metrics. Filesystem, network, swap, CPU temperature, pressure, ZFS, failed units and reboot indicators depend on the exported series. macOS hosts with Darwin node metrics can also report vitals. CPU utilization uses the two-minute idle rate when available. Network rates need two distinct samples. Container and VM inventories, btrfs errors and mounts excluded by the exporter require SSH.
 
+On macOS, the monitor groups APFS volumes by container and keeps the root volume. It skips devicefs and other mounts marked read-only, including installers and simulator images.
+
 **Troubleshooting.** HTTP 401/403 usually means the token or query permission needs attention. For missing or ambiguous data, compare the saved name against `node_load5` in Explore. The collector rejects down targets, samples older than three minutes, and samples more than 30 seconds in the future. It uses a ten-second timeout and a 2 MiB response limit. After editing the profile, press `r` to retry. If you stop using Grafana, revoke the token in Grafana.
 
 ## Shortcuts & Controls

@@ -92,7 +92,7 @@ const METRICS = [
   "node_memory_total_bytes", "node_memory_active_bytes", "node_memory_wired_bytes", "node_memory_compressed_bytes",
   "node_memory_swap_total_bytes", "node_memory_swap_used_bytes",
   "node_network_receive_bytes_total", "node_network_transmit_bytes_total",
-  "node_filesystem_size_bytes", "node_filesystem_free_bytes", "node_filesystem_avail_bytes",
+  "node_filesystem_size_bytes", "node_filesystem_free_bytes", "node_filesystem_avail_bytes", "node_filesystem_readonly",
   "node_zfs_zpool_state", "node_reboot_required",
 ];
 
@@ -180,13 +180,18 @@ function parseMetrics(data: QueryResult, target: ReturnType<typeof targetFor>) {
   const diskValues = (key: string) => new Map(all(key).map(p => [diskKey(p), p.value]));
   const available = diskValues("node_filesystem_avail_bytes");
   const free = diskValues("node_filesystem_free_bytes");
+  const readOnly = diskValues("node_filesystem_readonly");
   const rows: DiskRow[] = [];
   for (const point of all("node_filesystem_size_bytes")) {
     const { mountpoint: mount, device: source, fstype } = point.labels;
     const totalBytes = point.value;
-    const availBytes = available.get(diskKey(point));
+    const key = diskKey(point);
+    const availBytes = available.get(key);
     if (!validLabel(mount) || !validLabel(source) || !validLabel(fstype) || availBytes === undefined) continue;
-    const usedBytes = totalBytes - (free.get(diskKey(point)) ?? availBytes);
+    // macOS mounts installers and simulator images nearly full. The sealed
+    // system root is read-only too, but shares its storage with writable Data.
+    if (darwin && (fstype === "devicefs" || (mount !== "/" && readOnly.get(key) === 1))) continue;
+    const usedBytes = totalBytes - (free.get(key) ?? availBytes);
     const row = { source, fstype, mount, totalBytes, usedBytes, availBytes };
     if (includeDisk(row) && usedBytes >= 0 && usedBytes <= totalBytes && availBytes >= 0 && availBytes <= totalBytes)
       rows.push(row);

@@ -49,6 +49,11 @@ const linux = [
   point("node_uname_info", 1, { nodename: "demo", release: "6.1", sysname: "Linux" }),
   point("node_os_info", 1, { pretty_name: "Example Linux" }),
 ];
+const mac = [
+  ...core, point("node_uname_info", 1, { sysname: "Darwin" }),
+  point("node_memory_total_bytes", 10000), point("node_memory_active_bytes", 4000),
+  point("node_memory_wired_bytes", 2000), point("node_memory_compressed_bytes", 500),
+];
 function vector(values: typeof linux) {
   return Response.json({ status: "success", data: { resultType: "vector", result: values } });
 }
@@ -136,11 +141,34 @@ describe("Grafana source", () => {
   });
 
   test("Mac host memory and optional counters", async () => {
-    response = vector([...core, point("node_uname_info", 1, { sysname: "Darwin" }),
-      point("node_memory_total_bytes", 10000), point("node_memory_active_bytes", 4000),
-      point("node_memory_wired_bytes", 2000), point("node_memory_compressed_bytes", 500)]);
+    response = vector(mac);
     expect((await run()).host).toMatchObject({ memUsedBytes: 6500, memAvailableBytes: 3500,
       netRxBytes: null, netTxBytes: null, disks: [] });
+  });
+
+  test("Mac storage counts each APFS container once and omits read-only images", async () => {
+    const volume = (device: string, mountpoint: string, free: number, readonly: number, fstype = "apfs") => {
+      const labels = { mountpoint, device, fstype };
+      return [point("node_filesystem_size_bytes", 1000, labels), point("node_filesystem_avail_bytes", free, labels),
+        point("node_filesystem_readonly", readonly, labels)];
+    };
+    response = vector([...mac,
+      ...volume("/dev/disk3s1s1", "/", 250, 1),
+      ...volume("/dev/disk3s5", "/System/Volumes/Data", 200, 0),
+      ...volume("/dev/disk8s2", "/Volumes/Backup", 150, 0),
+      ...volume("/dev/disk4s1", "/Volumes/Installer", 1, 1, "hfs"),
+      ...volume("/dev/disk9s1", "/private/var/run/simulator", 10, 1),
+      ...volume("devices", "/Users/demo/DeviceFS", 1000, 0, "devicefs"),
+    ]);
+    const disks = (await run()).host.disks;
+    expect(requests[0].query).toContain("node_filesystem_readonly");
+    expect(disks).toHaveLength(2);
+    expect(disks[0]).toMatchObject({ mount: "/", source: "/dev/disk3s1s1", usedBytes: 800,
+      sharedMounts: ["/System/Volumes/Data"] });
+    expect(disks[1]).toMatchObject({ mount: "/Volumes/Backup", usedBytes: 850 });
+
+    response = vector([...linux, ...volume("/dev/sda1", "/var", 50, 1, "ext4")]);
+    expect((await run()).host.disks[0]).toMatchObject({ mount: "/var", usedBytes: 950 });
   });
 
   test("exact instance mappings, job and anonymous Grafana", async () => {
