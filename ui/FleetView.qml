@@ -6,7 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Pulse-series Fleet Matrix: every monitored host on one screen with live
-// status LEDs, Tailscale link type (Direct / DERP / Self), SSH RTT, CPU /
+// status LEDs, Tailscale link type (Direct / DERP / Self), collection time, CPU /
 // Memory / worst Disk mini meters, workload counts, and direct SSH / Mute
 // controls. Uses a bounded in-place Flickable so the panel never page-scrolls.
 Item {
@@ -607,7 +607,7 @@ Item {
                   }
                 }
 
-                // Tailscale Link + SSH RTT
+                // Tailscale link and collection time
                 ColumnLayout {
                   Layout.minimumWidth: root.colLinkW
                   Layout.preferredWidth: root.colLinkW
@@ -698,7 +698,7 @@ Item {
                     Layout.fillWidth: true
                     text: rowCard.metrics.workloadAlerts > 0
                       ? `${rowCard.metrics.workloadAlerts} alert${rowCard.metrics.workloadAlerts === 1 ? "" : "s"}`
-                      : (rowCard.metrics.hasData ? "clean" : "")
+                      : (rowCard.metrics.hasData ? (root.host.sourceFor(rowCard.target) === "grafana" ? "Grafana" : "clean") : "")
                     color: rowCard.metrics.workloadAlerts > 0 ? root.host.stateColor("fail") : root.host.inkDim
                     font.family: root.host.fontFamily
                     font.pixelSize: Style.font.caption

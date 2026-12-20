@@ -13,7 +13,7 @@ const MAX_SSH_STDOUT_BYTES = 1_048_576; // 1 MiB
 const MAX_SSH_STDERR_BYTES = 16_384;
 const MAX_STDERR_DRAIN_BYTES = 131_072; // 128 KiB hard ceiling before killing runaway stderr
 const MAX_CONTAINERS = 256;
-const MAX_DISKS = 64;
+export const MAX_DISKS = 64;
 const MAX_FAILED_UNITS = 16;
 const MAX_STORAGE_POOLS = 32;
 
@@ -379,7 +379,7 @@ export function parseSize(value: string): number | null {
   return factor === undefined ? null : Math.round(Number(match[1]) * factor);
 }
 
-interface DiskRow {
+export interface DiskRow {
   source: string;
   fstype: string;
   mount: string;
@@ -405,6 +405,14 @@ const LARGE_POOL_FSTYPES = new Set([
   "btrfs",
 ]);
 
+export function includeDisk({ mount, totalBytes, source, fstype }: DiskRow): boolean {
+  const type = fstype.toLowerCase();
+  return mount.startsWith("/") && totalBytes > 0 &&
+    (totalBytes < 50 * 1024 ** 4 || LARGE_POOL_FSTYPES.has(type)) &&
+    !IGNORED_FSTYPES.has(type) && !(source === "/dev/fuse" && type === "fuse") &&
+    !/^\/(sys|proc|dev|run)\//.test(mount) && mount !== "/etc/pve";
+}
+
 /**
  * df rows are `source fstype target size used avail`. Parse from both ends:
  * the three counters are always last and the source is always first, so a
@@ -424,28 +432,14 @@ export function parseDiskRows(lines: string[]): DiskRow[] {
 
     const source = parts[0];
     const fstype = parts[1];
-    const fstypeLower = fstype.toLowerCase();
     const mount = parts.slice(2, parts.length - 3).join(" ");
-    if (!mount.startsWith("/")) continue;
 
     // Drop pseudo filesystems (e.g. Tencent Lighthouse COS mounts report
     // hundreds of TB as ext4, efivarfs and Proxmox /etc/pve fuse config mounts
     // are not user storage). Exempt ZFS/btrfs pools so real >50 TiB storage
     // arrays are preserved.
-    if (totalBytes <= 0) continue;
-    if (totalBytes >= 50 * 1024 ** 4 && !LARGE_POOL_FSTYPES.has(fstypeLower)) continue;
-    if (IGNORED_FSTYPES.has(fstypeLower)) continue;
-    if (source === "/dev/fuse" && fstypeLower === "fuse") continue;
-    if (
-      mount.startsWith("/sys/") ||
-      mount.startsWith("/proc/") ||
-      mount.startsWith("/dev/") ||
-      mount.startsWith("/run/") ||
-      mount === "/etc/pve"
-    )
-      continue;
-
-    rows.push({ source, fstype, mount, totalBytes, usedBytes, availBytes });
+    const row = { source, fstype, mount, totalBytes, usedBytes, availBytes };
+    if (includeDisk(row)) rows.push(row);
   }
   return rows;
 }
@@ -689,7 +683,7 @@ function parseSysSection(lines: string[]): {
   return out;
 }
 
-function isVirtualNetIface(iface: string): boolean {
+export function isVirtualNetIface(iface: string): boolean {
   return (
     iface === "lo" ||
     iface === "docker0" ||

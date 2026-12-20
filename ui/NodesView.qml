@@ -50,8 +50,8 @@ Item {
       if (!d) continue
       if (cat === "monitored" && !host.isMonitored(d)) continue
       if (cat === "online" && !d.online) continue
-      if (cat === "linux" && !d.supportsMetrics) continue
-      if (cat === "other" && d.supportsMetrics) continue
+      if (cat === "linux" && String(d.os).toLowerCase() !== "linux") continue
+      if (cat === "other" && String(d.os).toLowerCase() === "linux") continue
       if (q !== "") {
         var hay = host.privacyMode
           ? [

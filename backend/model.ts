@@ -37,11 +37,13 @@ export interface HostMetrics {
   swapUsedBytes: number;
   disks: DiskMetrics[];
   /** Cumulative counters; the panel derives rates between refreshes. */
-  netRxBytes: number;
-  netTxBytes: number;
+  netRxBytes: number | null;
+  netTxBytes: number | null;
   /** Cumulative /proc/stat jiffies; the panel derives live CPU % between refreshes. */
   cpuTicksTotal?: number;
   cpuTicksIdle?: number;
+  /** Fraction busy from a Grafana rate query, including on first refresh. */
+  cpuUtilization?: number;
   /** Human-readable OS name from /etc/os-release PRETTY_NAME. */
   osName?: string;
   /** Kernel release from uname -r. */
@@ -100,12 +102,14 @@ export interface ContainerMetrics {
 
 export interface ServerSnapshot {
   schemaVersion: 1;
+  /** Older snapshots have no source and were always collected via SSH. */
+  source?: "ssh" | "grafana";
   generatedAt: string;
   sshHost: string;
   host: HostMetrics | null;
   containers: ContainerMetrics[];
   error: string;
-  /** End-to-end SSH telemetry round-trip time in milliseconds. */
+  /** End-to-end collector latency, not a network ping. */
   rttMs?: number | null;
 }
 

@@ -7,7 +7,7 @@
 **Your whole tailnet, one glowing chip in the bar. Green means go.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/nixfred/omarchy-server-status/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/nixfred/omarchy-server-status/actions/workflows/ci.yml)
-[![Version 1.0.2](https://img.shields.io/badge/version-1.0.2-43f2a1?style=flat-square)](./manifest.json)
+[![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-43f2a1?style=flat-square)](./manifest.json)
 [![Omarchy plugin](https://img.shields.io/badge/Omarchy-bar%20widget-38bdf8?style=flat-square)](https://omarchy.org)
 [![Tailscale native](https://img.shields.io/badge/Tailscale-native%20discovery-5eead4?style=flat-square)](https://tailscale.com)
 [![Runs on Bun](https://img.shields.io/badge/runtime-Bun%201.2%2B-c084fc?style=flat-square)](https://bun.sh)
@@ -22,7 +22,7 @@ You run a homelab, a Proxmox hypervisor, a few VPSes, and Docker or Podman servi
 
 > **Is everything OK over there?**
 
-**Tailscale Host Monitor v1.0.0** is a Pulse-series telemetry cockpit living in your Omarchy bar. One click opens a zero-page-scroll, theme-adapted dashboard covering live CPU utilization, 5-minute load averages, memory and swap, grouped btrfs and ZFS storage pools, dual-series network throughput sparklines, CPU package temperatures, failed systemd units, Tailscale Direct/DERP link health, key-expiry warnings, Docker, Podman, KVM/libvirt, and Proxmox VE VMs and LXCs.
+**SSH is the default.** Already collecting metrics in Grafana? [Set up Grafana](#grafana-setup) and switch sources in **About**. You can keep individual Linux hosts on SSH for workload details. Tailscale discovery and right-click SSH work in either mode.
 
 Nothing is installed, written, or left running on any remote server.
 
@@ -56,7 +56,7 @@ Nothing is installed, written, or left running on any remote server.
 
 ### 4. About & Diagnostics (`About` tab)
 
-<img src="assets/screenshot-about.png" alt="About and Diagnostics screen showing Tailscale daemon version, monitored fleet counts, ThemePalette guard audit status, and full shortcut reference" width="100%">
+<img src="assets/screenshot-grafana.png" alt="About tab with Grafana selected, a per-host SSH override, Grafana setup link, status cards and shortcuts" width="100%">
 
 *Full orbital `HostChip`, live Tailscale daemon and fleet health cards, transparent `ThemePalette` guard status (showing whether your active Omarchy theme passed or fell back and why), and a complete keyboard and mouse reference.*
 
@@ -81,6 +81,7 @@ flowchart LR
   subgraph Local["Local Bun Backend (Bounded Streams)"]
     TS["tailscale status --json"]
     SSH["Read-Only SSH Collector (1 Round Trip, BatchMode=yes)"]
+    Grafana["Optional Grafana collector"]
   end
 
   subgraph Remote["Remote Linux Servers (Zero Agents)"]
@@ -91,14 +92,16 @@ flowchart LR
   end
 
   Cockpit --> TS
-  Cockpit --> SSH
+  Cockpit -->|Default| SSH
+  Cockpit -->|Opt in| Grafana
+  Grafana --> Proxy["Grafana data source proxy"] --> Prom["Prometheus node metrics"]
   SSH --> Vitals
   SSH --> Disks
   SSH --> Containers
   SSH --> VMs
 ```
 
-Every Linux telemetry refresh is **one read-only SSH round trip**. Nothing is installed, written, or left running remotely.
+Each host refresh uses **one read-only SSH round trip** or **one Grafana query**. A Grafana query error never triggers a fallback login.
 
 - **Tailscale-native discovery**: reads `tailscale status --json` locally without probing your tailnet. Surfaces `Direct` vs `DERP` relay region, exit-node status, tunnel traffic, node tags, and **key-expiry warnings** (warns within 14 days, red when expired).
 - **Host vitals**: reads `/proc/loadavg`, `/proc/uptime`, `/proc/stat` (exact live CPU utilization % between refreshes), `/proc/meminfo` (BusyBox and locale safe, with `free -b` fallback), `/proc/net/dev` (colon-safe parsing for >100 GiB counters), `/etc/os-release`, `uname -r`, CPU thermal sensors (`hwmon`/`thermal_zone`), failed systemd units, and end-to-end SSH probe RTT.
@@ -113,7 +116,7 @@ Every Linux telemetry refresh is **one read-only SSH round trip**. Nothing is in
 - **Muting without lying to yourself**: click any warning or critical metric, container, VM, or failed systemd banner to toggle per-host `MUTE`/`MUTED` (plus prefix wildcards like `"container-kvm-test-drive-*"` in `~/.config/omarchy/server-status.json`), or click **HOST ALERTS** for whole-host maintenance muting. Cards keep their real numbers and colors so a maintenance window never turns into a blind spot.
 - **Session privacy mode**: press `P` or click the eye icon in the cockpit header (or enable `privacyMode` in plugin settings) to mask hostnames, Tailscale IPs, MagicDNS names, disk mount paths, container/VM names, failed unit names, and remote errors for screenshots and screen sharing.
 - **Theme-aware status guard**: reads Omarchy's active `colors.toml` (updating live on IPC theme switches and panel open) and validates saturation, perceptual distance, background contrast, and hue bands in `ThemePalette.js`. Themes whose colors swap or flatten traffic-light roles (`hackerman`, `matte-black`, `lumon`, `vantablack`, `white`) automatically keep the built-in `#69c58a` / `#e5b45d` / `#e66a6a` fallback.
-- **Trustworthy startup sweep**: stays green while checking previously selected Linux hosts sequentially (2s pacing) before emitting notifications or red/yellow bar rollups.
+- **Startup sweep** checks saved hosts sequentially before sending notifications. SSH probes have a two-second pause during startup.
 - **Saved targets no longer on the tailnet**: appear as dedicated red **"not on tailnet"** chips (only after a clean Tailscale discovery scan, never on a daemon error) with one-click **Remove** in both the Host ribbon and the Nodes tab.
 - **Drag-to-reorder chips**: drag any monitored host chip to reorder and persist `monitoredHosts` immediately.
 
@@ -124,7 +127,7 @@ Every Linux telemetry refresh is **one read-only SSH round trip**. Nothing is in
 - [Omarchy](https://omarchy.org) Shell with third-party plugin support (Quickshell + Qt 6)
 - [Bun](https://bun.sh) 1.2 or newer reachable from the shell's PATH (`pacman -S bun`, or symlink into `~/.local/bin` or `/usr/local/bin`)
 - [Tailscale](https://tailscale.com) installed locally for node discovery
-- Key-based passwordless SSH (`BatchMode=yes`) to monitored Linux servers
+- Key-based passwordless SSH (`BatchMode=yes`) for SSH monitoring, or a Grafana server with a Prometheus data source for Grafana monitoring
 - Optional remote runtimes (no install needed): `docker`, `podman`, `virsh`, Proxmox `qm` / `pct`
 
 ## Install & Update
@@ -150,6 +153,43 @@ Your saved node selection and mute rules remain in `~/.config/omarchy/server-sta
 
 ---
 
+## Grafana setup
+
+Skip this section to stay on SSH. Grafana mode queries existing **Prometheus node metrics** through the [Grafana data source proxy](https://grafana.com/docs/grafana/latest/developer-resources/api-reference/http-api/api-legacy/data_source/#data-source-proxy-calls). It needs no dashboard or direct Prometheus connection.
+
+1. In Grafana Explore, select your Prometheus data source and run `node_load5`. Check the `instance` and `job` labels. Copy the **data source UID** from its settings URL. The dashboard UID and the display name are different values.
+2. Create a [Grafana service account](https://grafana.com/docs/grafana/latest/administration/service-accounts/) with permission to query that data source. Use the least access your installation supports. Create a separate token per desktop.
+3. On each desktop, create a private profile outside the plugin and any synced dotfiles. Edit the profile locally so the token stays out of shell history.
+
+```bash
+profile="$HOME/.config/tailscale-host-monitor/grafana.json"
+mkdir -p -m 700 "$(dirname "$profile")"
+(umask 077 && touch "$profile")
+chmod 600 "$profile"
+"${EDITOR:-nano}" "$profile"
+```
+
+Start with these fields. Replace the example URL and UID. Add a `token` field containing your service account token as a JSON string. Omit that field only for anonymous access. Use an HTTPS base URL including any subpath. Plain HTTP works only on loopback.
+
+```json
+{
+  "url": "https://grafana.example.org",
+  "datasourceUid": "prometheus",
+  "job": "node",
+  "instances": {
+    "atlas.example.ts.net": "192.0.2.10:9100"
+  }
+}
+```
+
+`job` and `instances` are optional. Remove both for automatic matching by saved hostname or its short name, with an optional port. An IP address matches as a whole. For a custom label, map the exact saved target to its exact Prometheus `instance` as above. Set `job` to distinguish multiple scrape jobs.
+
+4. In **About**, select **Grafana** under **Metrics**. Check the Host tab for the source, query duration and sample time. To monitor one Linux host over SSH, select that machine and choose **Use SSH here** in About. Click **SSH override on** to return it to Grafana. Selecting **SSH** switches the fleet back. The panel saves your choice and exceptions in `~/.config/omarchy/server-status.json`. Keep all credentials in the private profile.
+
+**Coverage.** Node Exporter or Grafana Alloy must supply CPU, load, uptime and memory metrics. Filesystem, network, swap, CPU temperature, pressure, ZFS, failed units and reboot indicators depend on the exported series. macOS hosts with Darwin node metrics can also report vitals. CPU utilization uses the two-minute idle rate when available. Network rates need two distinct samples. Container and VM inventories, btrfs errors and mounts excluded by the exporter require SSH.
+
+**Troubleshooting.** HTTP 401/403 usually means the token or query permission needs attention. For missing or ambiguous data, compare the saved name against `node_load5` in Explore. The collector rejects down targets, samples older than three minutes, and samples more than 30 seconds in the future. It uses a ten-second timeout and a 2 MiB response limit. After editing the profile, press `r` to retry. If you stop using Grafana, revoke the token in Grafana.
+
 ## Shortcuts & Controls
 
 | Input | Action |
@@ -157,7 +197,7 @@ Your saved node selection and mute rules remain in `~/.config/omarchy/server-sta
 | `1`-`9` | Switch directly to monitored host 1 through 9 |
 | `Left` / `Right` | Cycle cockpit tabs (`Host` / `Fleet` / `Nodes` / `About`) |
 | `r` | Refresh selected host and Tailscale presence |
-| `R` | Refresh every monitored Linux host and Tailscale presence |
+| `R` | Refresh all monitored hosts and Tailscale presence |
 | `T` | Open SSH terminal to the selected host |
 | `B` | Open `btop` / `htop` / `top` over SSH on the selected host |
 | `P` | Toggle session privacy mask |
@@ -173,12 +213,13 @@ Your saved node selection and mute rules remain in `~/.config/omarchy/server-sta
 
 | Key | Default | Description |
 | --- | --- | --- |
+| `metricsSource` | `SSH` | Widget default, either `SSH` or `Grafana`. A saved choice in About takes precedence |
 | `sshHosts` | *(empty)* | Legacy seed on first run; manage nodes from the `Nodes` tab afterward |
-| `hostScanPreset` | `30 seconds` | Selected-host SSH cadence while the cockpit is open |
+| `hostScanPreset` | `30 seconds` | Selected-host cadence while the cockpit is open |
 | `customHostScanSec` | `30` | Custom seconds when `hostScanPreset` is `Custom` |
 | `tailnetScanPreset` | `5 minutes` | Local `tailscale status --json` discovery cadence |
 | `customTailnetScanSec` | `300` | Custom seconds when `tailnetScanPreset` is `Custom` |
-| `allHostsScanPreset` | `5 minutes` | Background SSH sweep cadence across selected Linux hosts |
+| `allHostsScanPreset` | `5 minutes` | Background sweep cadence across selected hosts |
 | `customAllHostsScanSec` | `300` | Custom seconds when `allHostsScanPreset` is `Custom` |
 | `panelWidth` | `1040` | Cockpit popup width in layout units (`320`-`1400`) |
 | `barStyle` | `chip` | `chip` (Pulse glowing Canvas die) or `icon` (minimalist glyph + dot) |
@@ -192,9 +233,10 @@ Run the collector standalone outside Omarchy to inspect raw JSON output:
 ```bash
 bun run backend/server-status.ts tailnet
 bun run backend/server-status.ts status --host <ssh-alias>
+bun run backend/server-status.ts status --source grafana --host atlas.example.ts.net
 ```
 
-Run the full test suite and bundle check (94 tests covering backend parsers, ZFS/btrfs grouping, Proxmox `qm`/`pct`, `/proc/net/dev` colon handling, `ThemePalette` guard across shipped themes, Qt 6.12 safety, and `Text.PlainText` invariants):
+Run the test suite and bundle check, including a local mock Grafana server and an isolated profile:
 
 ```bash
 bun run check

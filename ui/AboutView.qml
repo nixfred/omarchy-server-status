@@ -29,13 +29,14 @@ Item {
     property string hint: ""
     property color tint: Commons.Color.accent
 
-    height: Style.space(74)
+    implicitHeight: Math.max(Style.space(74), details.implicitHeight + Style.space(20))
     radius: Style.space(10)
     color: root.host.card
     border.width: 1
     border.color: root.host.cardEdge
 
     Column {
+      id: details
       anchors.fill: parent
       anchors.margins: Style.space(10)
       spacing: Style.space(3)
@@ -161,6 +162,44 @@ Item {
     }
   }
 
+  component SourceButton: Rectangle {
+    id: choice
+    required property string label
+    required property bool selected
+    required property string hint
+    signal picked()
+    implicitWidth: choiceText.implicitWidth + Style.space(20)
+    implicitHeight: Style.space(28)
+    radius: Style.space(6)
+    color: selected ? Util.alpha(Commons.Color.accent, 0.18) : (hover.containsMouse ? root.host.cardHover : root.host.card)
+    border.color: selected || activeFocus ? Commons.Color.accent : root.host.cardEdge
+    activeFocusOnTab: true
+    Keys.onSpacePressed: picked()
+    Keys.onReturnPressed: picked()
+
+    Text {
+      id: choiceText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: choice.label
+      color: choice.selected ? Commons.Color.accent : root.host.ink
+      font.family: root.host.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      font.bold: true
+    }
+    MouseArea {
+      id: hover
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: choice.picked()
+      PanelToolTip {
+        visible: hover.containsMouse
+        text: choice.hint
+      }
+    }
+  }
+
   Column {
     id: col
     width: parent.width
@@ -224,7 +263,7 @@ Item {
                 id: agentTxt
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
-                text: "AGENTLESS · READ-ONLY SSH"
+                text: root.host.metricsSource === "grafana" ? "GRAFANA · PROMETHEUS" : "AGENTLESS · READ-ONLY SSH"
                 color: root.host.stateColor("pass")
                 font.family: root.host.fontFamily
                 font.pixelSize: Math.max(8, Style.font.caption - 1)
@@ -236,7 +275,9 @@ Item {
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
-            text: "Pulse-series Tailscale fleet telemetry for Omarchy. Collects Linux host vitals, ZFS/btrfs storage pools, Docker, Podman, KVM/libvirt, and Proxmox VE VMs/LXCs in one read-only SSH round trip."
+            text: root.host.metricsSource === "grafana"
+              ? "Grafana supplies host metrics. Use SSH for containers, VMs and storage health. Terminal shortcuts always use SSH."
+              : "SSH collects Linux host metrics, storage health, containers and VMs. Grafana can use your existing Prometheus data source."
             color: root.host.inkDim
             font.family: root.host.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -248,8 +289,53 @@ Item {
             topPadding: Style.space(2)
             LinkPill { label: "GitHub Repository"; url: root.host.repoUrl }
             LinkPill { label: "nixfred.com"; url: root.host.authorUrl }
+            LinkPill { label: "Grafana setup"; url: root.host.repoUrl + "#grafana-setup" }
           }
         }
+      }
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(6)
+      Text {
+        textFormat: Text.PlainText
+        text: "METRICS"
+        color: root.host.inkDim
+        font.family: root.host.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
+      SourceButton {
+        label: "SSH"
+        selected: root.host.metricsSource === "ssh"
+        hint: "Use read-only SSH for all monitored Linux hosts (default)."
+        onPicked: root.host.chooseSource("ssh")
+      }
+      SourceButton {
+        label: "Grafana"
+        selected: root.host.metricsSource === "grafana"
+        hint: "Use the Grafana profile on this machine. See Grafana setup for instructions."
+        onPicked: root.host.chooseSource("grafana")
+      }
+      Item { Layout.fillWidth: true }
+      Text {
+        visible: overrideButton.visible
+        textFormat: Text.PlainText
+        text: root.host.displayHostName(root.host.activeHost, root.host.activeDevice?.name, root.host.activeDevice)
+        Layout.maximumWidth: root.width * 0.24
+        elide: Text.ElideRight
+        color: root.host.inkDim
+        font.family: root.host.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      SourceButton {
+        id: overrideButton
+        visible: root.host.metricsSource === "grafana" && String(root.host.activeDevice?.os).toLowerCase() === "linux"
+        label: selected ? "SSH override on" : "Use SSH here"
+        selected: root.host.activeSource === "ssh"
+        hint: selected ? "Return this host to Grafana." : "Use SSH for this host only, including workload details."
+        onPicked: root.host.toggleSshOverride()
       }
     }
 
@@ -261,7 +347,7 @@ Item {
       StatCard {
         Layout.fillWidth: true
         label: "TAILSCALE DAEMON"
-        value: `${root.host.tailnetDevices.length} nodes`
+        value: root.host.tailnetDevices.length === 1 ? "1 node" : `${root.host.tailnetDevices.length} nodes`
         hint: {
           var parts = [root.host.tailnetBackendState]
           if (root.host.tailnetVersion !== "") parts.push("v" + root.host.tailnetVersion.split("-")[0])
@@ -285,7 +371,9 @@ Item {
         Layout.fillWidth: true
         label: "MONITORED FLEET"
         value: `${root.rollup.online}/${root.rollup.total} online`
-        hint: `${root.rollup.containers} containers · ${root.rollup.vms} VMs`
+        hint: root.host.metricsSource === "grafana"
+          ? (root.host.sshOverrides.length === 1 ? "1 SSH override" : `${root.host.sshOverrides.length} SSH overrides`)
+          : `${root.rollup.containers} containers · ${root.rollup.vms} VMs`
         tint: root.host.stateColor(root.host.barState)
       }
 

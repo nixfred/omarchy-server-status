@@ -1211,7 +1211,7 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
       "displayContainerName", "formatBytes", "formatUptime", "levelFor", "liveCpuUtilization",
       "sharedMountsOf", "diskShareSuffix", "poolHealthState", "poolHealthForDisk", "psiSummary",
       "diskTooltip", "hostRows", "containerState",
-      "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState", "summaryForSnapshot",
+      "sourceFor", "sourceName", "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState", "summaryForSnapshot",
       "filterWorkloads",
     ];
     for (const name of fnNames) {
@@ -1222,6 +1222,7 @@ describe("comprehensive issue muteability and all-green bar icon", () => {
       "state",
       `
       var hostList = state.hostList;
+      var metricsSource = "ssh", sshOverrides = [];
       var tailnetDevices = state.tailnetDevices;
       var snapshotsByHost = state.snapshotsByHost;
       var hostFetchFailedByHost = state.hostFetchFailedByHost;
@@ -1648,13 +1649,14 @@ BTRFS\t/data\t0
       "displayContainerName", "formatBytes", "formatUptime", "levelFor", "liveCpuUtilization",
       "sharedMountsOf", "diskShareSuffix", "poolHealthState", "poolHealthForDisk", "psiSummary",
       "diskTooltip", "hostRows", "containerState",
-      "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState",
+      "sourceFor", "sourceName", "summaryFor", "activeIssuesFor", "fleetActiveIssues", "worstState",
     ];
     const src = fnNames.map(fn).join("\n");
     const h = new Function(
       "state",
       `
       var hostList = state.hostList;
+      var metricsSource = "ssh", sshOverrides = [];
       var tailnetDevices = state.tailnetDevices;
       var snapshotsByHost = state.snapshotsByHost;
       var hostFetchFailedByHost = {};

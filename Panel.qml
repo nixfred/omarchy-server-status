@@ -19,7 +19,7 @@ Panel {
   // Kept in step with manifest.json by a test, rather than read from disk at
   // runtime: the panel should not gain a file read and a failure mode just to
   // print its own version.
-  readonly property string pluginVersion: "1.1.0"
+  readonly property string pluginVersion: "1.2.0"
   readonly property string pluginName: "Tailscale Host Monitor"
   readonly property string repoUrl: "https://github.com/nixfred/omarchy-server-status"
   readonly property string authorUrl: "https://nixfred.com"
@@ -51,6 +51,8 @@ Panel {
   property string runtimePath: ""
   property string runtimeProbeOutput: ""
   property string fetchHost: ""
+  property int sourceGeneration: 0
+  property int fetchGeneration: 0
   property var pendingHosts: []
   property var snapshotsByHost: ({})
   property var previousByHost: ({})
@@ -69,7 +71,12 @@ Panel {
   property string tailnetLatestVersion: ""
   property bool tailnetUpdateAvailable: false
   property bool tailnetUrgentUpdate: false
-  property var tailnetDevices: []
+  property var discoveredDevices: []
+  readonly property var tailnetDevices: discoveredDevices.map(function(device) {
+    if (/^(macos|darwin)$/i.test(device.os) && root.sourceFor(root.configuredTarget(device)) === "grafana")
+      return Object.assign({}, device, { supportsMetrics: true })
+    return device
+  })
   property bool selectionReady: false
   property var selectedHosts: []
   property var mutedWarningsByHost: ({})
@@ -99,6 +106,11 @@ Panel {
   property int startupSweepFinished: 0
 
   readonly property string sshHosts: String(setting("sshHosts", ""))
+  property string sourceChoice: ""
+  property var sshOverrides: []
+  readonly property string metricsSource: (sourceChoice || String(setting("metricsSource", "SSH"))).toLowerCase()
+  readonly property string sourceKey: JSON.stringify([metricsSource, sshOverrides])
+  readonly property string activeSource: sourceFor(activeHost)
   readonly property int legacyRefreshIntervalSec: boundedInt(setting("refreshIntervalSec", 30), 10, 3600)
   readonly property string hostScanPreset: String(setting("hostScanPreset", "30 seconds"))
   readonly property int customHostScanSec: boundedInt(setting("customHostScanSec", legacyRefreshIntervalSec), 10, 3600)
@@ -408,6 +420,45 @@ Panel {
     writeSelection()
   }
 
+  function sourceFor(hostAlias) {
+    return sshOverrides.indexOf(hostAlias) >= 0 ? "ssh" : metricsSource
+  }
+
+  function sourceName(source) {
+    return source === "grafana" ? "Grafana" : (source === "ssh" ? "SSH" : "Unknown")
+  }
+
+  function chooseSource(source) {
+    if (!selectionReady || (source !== "ssh" && source !== "grafana")) return
+    sourceChoice = source
+    writeSelection()
+  }
+
+  function toggleSshOverride() {
+    if (!selectionReady || metricsSource !== "grafana" || !activeDevice || String(activeDevice.os).toLowerCase() !== "linux") return
+    sshOverrides = activeSource === "ssh" ? sshOverrides.filter(function(h) { return h !== activeHost }) : sshOverrides.concat([activeHost])
+    writeSelection()
+  }
+
+  // A pending SSH response must not populate a newly selected Grafana view
+  // (or vice versa). Let the old child exit and discard its generation.
+  onSourceKeyChanged: {
+    if (!selectionReady) return
+    sourceGeneration += 1
+    pendingHosts = []
+    startupPaceTimer.stop()
+    startupSweepStarted = false
+    startupSweepComplete = false
+    snapshotsByHost = ({})
+    previousByHost = ({})
+    historyByHost = ({})
+    hostFetchFailedByHost = ({})
+    notifiedKeyByHost = ({})
+    lastError = ""
+    startupSelectedHosts = hostList.slice()
+    maybeStartStartupSweep()
+  }
+
   function sameHostList(left, right) {
     if (!(left instanceof Array) || !(right instanceof Array) || left.length !== right.length) return false
     for (var index = 0; index < left.length; index += 1)
@@ -419,6 +470,8 @@ Panel {
     if (!selectionReady) return
     selectionFile.setText(JSON.stringify({
       version: 1,
+      metricsSource: sourceChoice || undefined,
+      sshOverrides: sshOverrides.length ? sshOverrides : undefined,
       monitoredHosts: selectedHosts,
       activeHost: activeHost,
       mutedHosts: mutedHostAlerts,
@@ -432,6 +485,8 @@ Panel {
       if (!parsed || parsed.version !== 1 || !(parsed.monitoredHosts instanceof Array))
         throw new Error("Unsupported selection file")
       var loadedHosts = parsed.monitoredHosts.map(String).filter(function(host) { return host.trim() !== "" })
+      sourceChoice = String(parsed.metricsSource || "").toLowerCase()
+      sshOverrides = parsed.sshOverrides instanceof Array ? parsed.sshOverrides.map(String) : []
       if (!startupSelectionCaptured) {
         startupSelectedHosts = loadedHosts.slice()
         startupSelectionCaptured = true
@@ -488,7 +543,8 @@ Panel {
       for (var index = 0; index < hosts.length; index += 1) {
         var hostAlias = String(hosts[index])
         var snapshotValue = parsed.snapshots[hostAlias]
-        if (snapshotValue && snapshotValue.schemaVersion === 1)
+        if (snapshotValue && snapshotValue.schemaVersion === 1 &&
+            (snapshotValue.source || "ssh") === sourceFor(hostAlias))
           loaded[hostAlias] = snapshotValue
       }
       // A live response can beat the disk read during shell startup. Current
@@ -1018,6 +1074,7 @@ Panel {
   }
 
   function liveCpuUtilization(info, previous) {
+    if (info && typeof info.cpuUtilization === "number") return info.cpuUtilization
     if (!info || !previous || !previous.host) return null
     var curTotal = Number(info.cpuTicksTotal)
     var curIdle = Number(info.cpuTicksIdle)
@@ -1234,10 +1291,11 @@ Panel {
         })
       }
     }
-    var netDetail = "rx " + formatBytes(info.netRxBytes) + " · tx " + formatBytes(info.netTxBytes) + " total"
+    var hasNetwork = info.netRxBytes != null && info.netTxBytes != null
+    var netDetail = hasNetwork ? "rx " + formatBytes(info.netRxBytes) + " · tx " + formatBytes(info.netTxBytes) + " total" : "No network counters"
     var rxRate = -1
     var txRate = -1
-    if (previous && previous.host && elapsedSec > 0) {
+    if (hasNetwork && previous && previous.host && previous.host.netRxBytes != null && previous.host.netTxBytes != null && elapsedSec > 0) {
       var rx = (info.netRxBytes - previous.host.netRxBytes) / elapsedSec
       var tx = (info.netTxBytes - previous.host.netTxBytes) / elapsedSec
       if (rx >= 0 && tx >= 0) {
@@ -1246,7 +1304,7 @@ Panel {
         netDetail = "↓ " + formatBytes(rx) + "/s · ↑ " + formatBytes(tx) + "/s"
       }
     }
-    rows.push({ id: "net", label: "Network", state: "pass", detail: netDetail, value: 0, rxRate: rxRate, txRate: txRate })
+    rows.push({ id: "net", label: "Network", state: hasNetwork ? "pass" : "unknown", detail: netDetail, value: 0, rxRate: rxRate, txRate: txRate })
     rows.push({
       id: "uptime",
       label: "Uptime",
@@ -1484,9 +1542,8 @@ Panel {
     }
     if (device && !device.supportsMetrics) return worst
     var snap = snapshotsByHost[hostAlias]
-    var sshFailed = hostFetchFailedByHost[hostAlias] === true || (snap && Boolean(snap.error))
-    if (sshFailed) {
-      if (!isWarningMuted(hostAlias, "ssh-error")) return "fail"
+    if (hostFetchFailedByHost[hostAlias] === true || (snap && Boolean(snap.error))) {
+      if (!isWarningMuted(hostAlias, sourceFor(hostAlias) + "-error")) return "fail"
       if (!snap || !snap.host) return worst
     }
     if (!snap) return isWarningMuted(hostAlias, "no-telemetry") ? worst : "unknown"
@@ -1530,10 +1587,10 @@ Panel {
     }
     if (!device.supportsMetrics) return issues
     var snap = snapshotsByHost[hostAlias]
-    var sshFailed = hostFetchFailedByHost[hostAlias] === true || (snap && Boolean(snap.error))
-    if (sshFailed) {
-      if (!isWarningMuted(hostAlias, "ssh-error"))
-        issues.push({ host: hostAlias, id: "ssh-error", state: "fail", label: "SSH error" })
+    if (hostFetchFailedByHost[hostAlias] === true || (snap && Boolean(snap.error))) {
+      var source = sourceFor(hostAlias)
+      if (!isWarningMuted(hostAlias, source + "-error"))
+        issues.push({ host: hostAlias, id: source + "-error", state: "fail", label: sourceName(source) + " error" })
       if (!snap || !snap.host) return issues
     }
     if (!snap) {
@@ -1852,7 +1909,7 @@ Panel {
       tailnetUpdateAvailable = parsed.updateAvailable === true
       tailnetUrgentUpdate = parsed.urgentUpdate === true
       tailnetError = String(parsed.error || "")
-      tailnetDevices = parsed.devices
+      discoveredDevices = parsed.devices
       lastTailnetScanAtMs = Date.now()
       tailnetInitialScanComplete = true
       var selectionChanged = false
@@ -1876,7 +1933,7 @@ Panel {
     var queue = pendingHosts.slice()
     for (var index = 0; index < hosts.length; index += 1) {
       var hostAlias = String(hosts[index] || "")
-      if (hostAlias !== "" && queue.indexOf(hostAlias) < 0 && hostAlias !== fetchHost)
+      if (hostAlias !== "" && queue.indexOf(hostAlias) < 0 && (hostAlias !== fetchHost || fetchGeneration !== sourceGeneration))
         queue.push(hostAlias)
     }
     pendingHosts = queue
@@ -1885,15 +1942,16 @@ Panel {
 
   function pump() {
     if (!backendReady()) return
-    if (statusProcess.running || startupPaceTimer.running) return
+    if (fetchHost !== "" || statusProcess.running || startupPaceTimer.running) return
     if (pendingHosts.length === 0) { refreshing = false; return }
     var queue = pendingHosts.slice()
     fetchHost = queue.shift()
+    fetchGeneration = sourceGeneration
     pendingHosts = queue
     processOutput = ""
     processError = ""
     refreshing = true
-    statusProcess.command = [runtimePath, "run", backendPath, "status", "--host", fetchHost, "--compact"]
+    statusProcess.command = [runtimePath, "run", backendPath, "status", "--host", fetchHost, "--source", sourceFor(fetchHost), "--compact"]
     statusProcess.running = true
   }
 
@@ -1906,7 +1964,7 @@ Panel {
       var snap = snapshotsByHost[h]
       if (!snap || !snap.host) continue
       var info = snap.host
-      var cpuSample = Math.min(1, info.cpuCount > 0 ? info.load5 / info.cpuCount : 0)
+      var cpuSample = typeof info.cpuUtilization === "number" ? info.cpuUtilization : Math.min(1, info.cpuCount > 0 ? info.load5 / info.cpuCount : 0)
       var memSample = info.memTotalBytes > 0 ? Math.max(0, Math.min(1, (info.memTotalBytes - info.memAvailableBytes) / info.memTotalBytes)) : 0
       updated[h] = { cpu: [cpuSample], mem: [memSample], rx: [], tx: [] }
     }
@@ -1928,7 +1986,8 @@ Panel {
     nextCpu.push(cpuSample)
     nextMem.push(memSample)
 
-    if (previous && previous.host && previous.generatedAt && next.generatedAt) {
+    if (previous && previous.host && previous.generatedAt && next.generatedAt &&
+        info.netRxBytes != null && info.netTxBytes != null && previous.host.netRxBytes != null && previous.host.netTxBytes != null) {
       var elapsed = (new Date(next.generatedAt).getTime() - new Date(previous.generatedAt).getTime()) / 1000
       if (isFinite(elapsed) && elapsed > 0) {
         var rx = (info.netRxBytes - previous.host.netRxBytes) / elapsed
@@ -1949,13 +2008,17 @@ Panel {
     try {
       var parsed = JSON.parse(String(raw || ""))
       if (!parsed || parsed.schemaVersion !== 1) throw new Error("Unsupported snapshot")
+      if ((parsed.source || "ssh") !== sourceFor(hostAlias) || parsed.sshHost !== hostAlias)
+        throw new Error("Mismatched collector response")
       setHostFetchFailed(hostAlias, String(parsed.error || "") !== "")
       var previous = snapshotsByHost[hostAlias]
       maybeNotify(hostAlias, previous, parsed)
-      recordHistorySample(hostAlias, previous, parsed)
-      var previousMap = Object.assign({}, previousByHost)
-      if (previous) previousMap[hostAlias] = previous
-      previousByHost = previousMap
+      // Polls can be faster than the exporter. Retain the last distinct
+      // sample for the network delta and avoid repeating sparkline points.
+      if (!previous || !parsed.host || !previous.host || previous.generatedAt !== parsed.generatedAt) {
+        recordHistorySample(hostAlias, previous, parsed)
+        if (previous) previousByHost = Object.assign({}, previousByHost, { [hostAlias]: previous })
+      }
       var merged = Object.assign({}, snapshotsByHost)
       merged[hostAlias] = parsed
       snapshotsByHost = merged
@@ -2007,7 +2070,7 @@ Panel {
 
   function summaryForSnapshot(snap, hostAlias) {
     if (!snap) return isWarningMuted(hostAlias, "no-telemetry") ? "pass" : "unknown"
-    if (snap.error) return isWarningMuted(hostAlias, "ssh-error") ? "pass" : "fail"
+    if (snap.error) return isWarningMuted(hostAlias, sourceFor(hostAlias) + "-error") ? "pass" : "fail"
     var worst = "pass"
     var rows = hostRows(snap.host, null, 0)
     for (var index = 0; index < rows.length; index += 1) {
@@ -2109,6 +2172,10 @@ Panel {
   function statusJson() {
     return JSON.stringify({
       version: root.pluginVersion,
+      metricsSource: root.metricsSource,
+      activeSource: root.activeSource,
+      sampleSource: root.snapshot.source || "",
+      startupComplete: root.startupSweepComplete,
       opened: root.opened,
       activeTab: root.activeTab,
       activeHost: root.activeHost,
@@ -2695,7 +2762,7 @@ Panel {
           readonly property string hostErr: root.lastError !== ""
             ? root.lastError
             : (root.activeHost !== "" && root.hostFetchFailedByHost[root.activeHost] === true
-                ? "SSH telemetry collection failed for this host."
+                ? root.sourceName(root.activeSource) + " telemetry collection failed for this host."
                 : "")
           readonly property bool tailnetHealthMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted("__tailnet__", "tailnet-health")
           readonly property bool tailnetUpdateMuted: root.alertPolicyRevision >= 0 && root.isWarningMuted("__tailnet__", "tailscale-update")
@@ -2718,13 +2785,13 @@ Panel {
                             : ""))))
           readonly property string errMsg: (showTailnetHealth || showTailnetUpdate) ? root.plain(rawErr) : root.displayError(rawErr)
           readonly property bool isTailnetErr: root.selectionSaveError === "" && root.tailnetError !== ""
-          readonly property bool isHostSshErr: root.selectionSaveError === "" && root.tailnetError === "" && !root.runtimeMissing && root.activeHost !== "" && hostErr !== ""
+          readonly property bool isHostErr: root.selectionSaveError === "" && root.tailnetError === "" && !root.runtimeMissing && root.activeHost !== "" && hostErr !== ""
           readonly property bool isWarnBanner: showTailnetHealth || showTailnetUpdate
           readonly property string muteTargetHost: (isTailnetErr || isWarnBanner) ? "__tailnet__" : root.activeHost
           readonly property string muteWarningId: isTailnetErr
             ? "tailnet-error"
-            : (showTailnetHealth ? "tailnet-health" : (showTailnetUpdate ? "tailscale-update" : "ssh-error"))
-          readonly property bool canMuteErr: isTailnetErr || isHostSshErr || isWarnBanner
+            : (showTailnetHealth ? "tailnet-health" : (showTailnetUpdate ? "tailscale-update" : root.activeSource + "-error"))
+          readonly property bool canMuteErr: isTailnetErr || isHostErr || isWarnBanner
           readonly property bool errMuted: canMuteErr && root.alertPolicyRevision >= 0 && root.isWarningMuted(muteTargetHost, muteWarningId)
           readonly property color bannerTint: isWarnBanner ? root.stateColor("warn") : root.urgent
           visible: errMsg !== ""
@@ -3037,12 +3104,12 @@ Panel {
               InfoField {
                 readonly property string routesHint: root.routesSummary(root.activeDevice)
                 Layout.preferredWidth: Style.space(148)
-                label: root.snapshot && root.snapshot.rttMs ? `LINK · ${root.snapshot.rttMs} ms` : "TAILSCALE LINK"
+                label: root.snapshot && root.snapshot.rttMs ? `${root.sourceName(root.activeSource).toUpperCase()} · ${root.snapshot.rttMs} ms` : "TAILSCALE LINK"
                 value: root.linkLabel(root.activeDevice) + (routesHint !== "" ? ` · ${routesHint}` : "")
                 valueColor: root.activeDevice && root.activeDevice.online
                   ? (root.activeDevice.connectionType === "relay" ? root.stateColor("warn") : root.stateColor("pass"))
                   : root.inkDim
-                tooltipText: root.routesTooltip(root.activeDevice)
+                tooltipText: (root.snapshot.rttMs ? "Collection time via " + root.sourceName(root.activeSource) + ". Link type comes from Tailscale.\n" : "") + root.routesTooltip(root.activeDevice)
               }
 
               InfoField {
@@ -3677,7 +3744,7 @@ Panel {
                     visible: !netSysCard.showSystemdPill && !netSysCard.showKeyPill && !netSysCard.showRebootPill && !netSysCard.showPsiPill
                     textFormat: Text.PlainText
                     Layout.fillWidth: true
-                    text: root.hostInfo && root.hostInfo.kernel ? `kernel ${root.hostInfo.kernel}` : "systemd clean"
+                    text: root.hostInfo && root.hostInfo.kernel ? `kernel ${root.hostInfo.kernel}` : (root.activeSource === "grafana" ? "Host metrics only" : "systemd clean")
                     color: root.inkDim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -4140,9 +4207,9 @@ Panel {
             anchors.rightMargin: Style.space(12)
             anchors.verticalCenter: parent.verticalCenter
             text: !root.startupSweepComplete
-              ? `${root.startupProgressText()} · sequential SSH · 2s pacing`
+              ? `${root.startupProgressText()} · ${root.sourceName(root.metricsSource)}`
               : (root.snapshot && root.snapshot.generatedAt && root.activeTab === "host" && root.activeDevice && root.activeDevice.supportsMetrics
-                  ? `Updated ${new Date(root.snapshot.generatedAt).toLocaleTimeString()}${root.refreshing && root.fetchHost === root.activeHost ? " · refreshing…" : ""} · cadence ${root.cadenceText(root.hostScanIntervalSec)} / ${root.cadenceText(root.tailnetScanIntervalSec)} / ${root.cadenceText(root.allHostsScanIntervalSec)}`
+                  ? `${root.activeSource === "grafana" ? "Grafana · host only" : "SSH"} · ${root.snapshot.error ? "Failed" : "Updated"} ${new Date(root.snapshot.generatedAt).toLocaleTimeString()}${root.refreshing && root.fetchHost === root.activeHost ? " · refreshing…" : ""} · cadence ${root.cadenceText(root.hostScanIntervalSec)} / ${root.cadenceText(root.tailnetScanIntervalSec)} / ${root.cadenceText(root.allHostsScanIntervalSec)}`
                   : `Cadence · host ${root.cadenceText(root.hostScanIntervalSec)} · tailnet ${root.cadenceText(root.tailnetScanIntervalSec)} · sweep ${root.cadenceText(root.allHostsScanIntervalSec)}`)
             color: root.inkMuted
             font.family: root.fontFamily
@@ -4279,12 +4346,18 @@ Panel {
     onExited: function(exitCode) {
       statusKillTimer.stop()
       var completedHost = root.fetchHost
+      var generation = root.fetchGeneration
       var rawOut = root.processOutput
       var rawErr = root.processError.trim()
       root.processError = rawErr
-      var storedOk = rawOut !== "" ? root.storeSnapshot(completedHost, rawOut) : false
+      var storedOk = generation === root.sourceGeneration && rawOut !== "" && root.storeSnapshot(completedHost, rawOut)
       Qt.callLater(function() {
         if (typeof root === "undefined" || !root || typeof root.finishStartupHost !== "function") return
+        if (generation !== root.sourceGeneration) {
+          root.fetchHost = ""
+          root.pump()
+          return
+        }
         if (exitCode !== 0 || rawOut === "" || !storedOk) {
           root.setHostFetchFailed(completedHost, true)
           if (completedHost === root.activeHost && (exitCode !== 0 || rawOut === ""))
@@ -4292,7 +4365,7 @@ Panel {
         }
         root.finishStartupHost(completedHost)
         root.fetchHost = ""
-        if (!root.startupSweepComplete && root.pendingHosts.length > 0)
+        if (!root.startupSweepComplete && root.pendingHosts.length > 0 && root.sourceFor(completedHost) === "ssh")
           startupPaceTimer.restart()
         else
           root.pump()
@@ -4356,7 +4429,7 @@ Panel {
 
   FileView {
     id: snapshotCacheFile
-    path: root.snapshotCachePath
+    path: root.selectionReady ? root.snapshotCachePath : ""
     atomicWrites: true
     printErrors: false
     onLoaded: root.loadSnapshotCache(text())
@@ -4398,7 +4471,7 @@ Panel {
     }
   }
 
-  // Only the selected host receives frequent SSH telemetry while the panel is
+  // Only the selected host receives frequent telemetry while the panel is
   // open. Tailnet discovery and all-host sweeps run on independent cadences.
   Timer {
     interval: root.hostScanIntervalSec * 1000

@@ -2,12 +2,12 @@
   "schemaVersion": 1,
   "id": "io.github.nixfred.tailscale-host-monitor",
   "name": "Tailscale Host Monitor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "nixfred",
   "license": "MIT",
   "homepage": "https://nixfred.com",
   "repository": "https://github.com/nixfred/omarchy-server-status",
-  "description": "Pulse-series Tailscale fleet cockpit for the Omarchy bar: monitor every tailnet node, Linux vitals, ZFS/btrfs storage pools, Docker, Podman, KVM, and Proxmox VE over read-only SSH.",
+  "description": "Monitor your Tailscale fleet using read-only SSH or an existing Grafana Prometheus data source. SSH includes ZFS, btrfs, Docker, Podman, KVM and Proxmox VE.",
   "kinds": [
     "bar-widget"
   ],
@@ -16,11 +16,12 @@
   },
   "barWidget": {
     "displayName": "Tailscale Host Monitor",
-    "description": "Pulse-series tailnet telemetry cockpit; tracks Tailscale presence on every device and deep agentless Linux metrics over read-only SSH.",
+    "description": "Tailscale presence and host metrics via read-only SSH or Grafana.",
     "category": "Development",
     "allowMultiple": false,
     "defaultSection": "center",
     "defaults": {
+      "metricsSource": "SSH",
       "sshHosts": "",
       "refreshIntervalSec": 30,
       "hostScanPreset": "30 seconds",
@@ -36,6 +37,14 @@
     },
     "schema": [
       {
+        "key": "metricsSource",
+        "type": "enum",
+        "label": "Default metrics source",
+        "options": ["SSH", "Grafana"],
+        "defaultValue": "SSH",
+        "description": "Used until you choose a source in About. Grafana needs a local private profile and a Prometheus data source."
+      },
+      {
         "key": "sshHosts",
         "type": "string",
         "label": "Initial SSH hosts (legacy)",
@@ -48,7 +57,7 @@
         "label": "Selected host scan",
         "options": ["15 seconds", "30 seconds", "1 minute", "5 minutes", "Custom"],
         "defaultValue": "30 seconds",
-        "description": "SSH telemetry cadence for the selected host while the panel is open."
+        "description": "Telemetry cadence for the selected host while the panel is open."
       },
       {
         "key": "customHostScanSec",
@@ -84,7 +93,7 @@
         "label": "All monitored hosts scan",
         "options": ["5 minutes", "15 minutes", "30 minutes", "1 hour", "Custom"],
         "defaultValue": "5 minutes",
-        "description": "Background SSH sweep for status indicators and notifications across selected Linux hosts."
+        "description": "Background sweep for status indicators and notifications across selected hosts."
       },
       {
         "key": "customAllHostsScanSec",
