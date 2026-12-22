@@ -57,6 +57,12 @@ describe("SSH command construction", () => {
     expect(REMOTE_SCRIPT).toContain("-x iso9660");
   });
 
+  test("keeps the remote script alive under zsh login shells", () => {
+    // zsh aborts a script on an unmatched glob ("no matches found"), which cut
+    // off memory, network, disk and container sections on zsh hosts.
+    expect(REMOTE_SCRIPT).toContain("ls -d /sys/class/hwmon/hwmon*");
+  });
+
   test("collects docker and podman independently and lists libvirt domains", () => {
     expect(REMOTE_SCRIPT).toContain("sudo -n docker version");
     expect(REMOTE_SCRIPT).toContain("sudo -n podman version");

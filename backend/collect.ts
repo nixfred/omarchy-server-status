@@ -157,7 +157,7 @@ echo "@@SYS@@"
 printf 'KERNEL=%s\n' "$(uname -r 2>/dev/null || true)"
 printf 'OS=%s\n' "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | head -n 1 | tr -d '\"')"
 TEMP_RAW=""
-for hw in /sys/class/hwmon/hwmon*; do
+for hw in $(ls -d /sys/class/hwmon/hwmon* 2>/dev/null); do
   [ -r "$hw/name" ] && [ -r "$hw/temp1_input" ] || continue
   case "$(cat "$hw/name" 2>/dev/null)" in
     k10temp|coretemp|zenpower|cpu_thermal|x86_pkg_temp|soc_thermal|acpitz)
