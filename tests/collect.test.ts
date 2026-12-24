@@ -59,7 +59,9 @@ describe("SSH command construction", () => {
 
   test("keeps the remote script alive under zsh login shells", () => {
     // zsh aborts a script on an unmatched glob ("no matches found"), which cut
-    // off memory, network, disk and container sections on zsh hosts.
+    // off memory, network, disk and container sections on zsh hosts, and skips
+    // POSIX word-splitting on $DF_ARGS / $bin / $ids unless emulating sh.
+    expect(REMOTE_SCRIPT).toContain("emulate sh 2>/dev/null || true");
     expect(REMOTE_SCRIPT).toContain("ls -d /sys/class/hwmon/hwmon*");
   });
 

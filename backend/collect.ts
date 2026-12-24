@@ -133,6 +133,7 @@ export async function readBounded(
  * never leave the host.
  */
 export const REMOTE_SCRIPT = `
+emulate sh 2>/dev/null || true
 set -o pipefail 2>/dev/null || true
 run_to() {
   if command -v timeout >/dev/null 2>&1; then
